@@ -83,7 +83,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V227_DAVE_DEPENDENCY_AND_BF_VOICE_LOG_FIX_2026-11-05 | BASE=V226_DAVE_VOICE_ENCRYPTION_READY_GATE_2026-11-05"
+NOTICE_BF_PATCH_VERSION = "V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06 | BASE=V227_DAVE_DEPENDENCY_AND_BF_VOICE_LOG_FIX_2026-11-05"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -2944,6 +2944,16 @@ INOTIAWAR_VOICE_PREALERT_SCHEDULE = (
     ("boss_final_pre30", 11, 14, 30, "อีก 30 วินาที บอสจะเกิดตรงจุดกลางแผนที่ ให้เตรียมตัวโจมตี"),
 )
 
+# V228: Sunday-only one-minute Voice alerts before the existing Inotia War spawn slots.
+# These are additive; the original :30-second warnings and spawn-time notifications remain intact.
+INOTIAWAR_VOICE_ONE_MINUTE_PREALERT_SCHEDULE = (
+    ("boss_mid_1_pre60", 11, 1, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 4 และ 6"),
+    ("boss_four_1_pre60", 11, 4, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 1, 3, 7 และ 9"),
+    ("boss_mid_2_pre60", 11, 7, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 4 และ 6"),
+    ("boss_four_2_pre60", 11, 9, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 1, 3, 7 และ 9"),
+    ("boss_final_pre60", 11, 14, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 5"),
+)
+
 INOTIAWAR_MESSAGES = {
     "prepare": {
         "th": "Inotia War ถึงเวลาเตรียมตัวแล้วค่ะ",
@@ -3071,6 +3081,8 @@ AUTO_ATTENDANCE_EXCLUDED_BOSSES = {
 def is_auto_attendance_excluded_boss(boss_name: str) -> bool:
     return str(boss_name or "").strip().casefold() in AUTO_ATTENDANCE_EXCLUDED_BOSSES
 attendance_lifecycle_lock = asyncio.Lock()
+# V228: serialize Weekly Guild activity creation with /weeklyguild enable/disable + close.
+weekly_guild_attendance_toggle_lock = asyncio.Lock()
 
 # V170: exact close scheduling for Attendance activities.
 # One in-memory task per (guild, activity) prevents the generic lifecycle scan or
@@ -10612,7 +10624,9 @@ async def inotiawar_command(interaction: discord.Interaction, status: app_comman
     await guarded_interaction_followup_send(
         interaction, "interaction-followup",
         f"{state_text} ระบบแจ้งเตือน **Inotia War** ทุกวันอาทิตย์เรียบร้อยแล้ว\n"
-        f"🕐 เวลา: **10:50, 11:00, 11:02, 11:05, 11:08, 11:10, 11:15 น. (เวลาไทย)**\n"
+        f"🕐 เวลาแจ้งเตือนหลัก: **10:50, 11:00, 11:02, 11:05, 11:08, 11:10, 11:15 น. (เวลาไทย)**\n"
+        f"🔔 เตือนล่วงหน้า 1 นาที: **11:01 Numpad 4,6 | 11:04 Numpad 1,3,7,9 | 11:07 Numpad 4,6 | 11:09 Numpad 1,3,7,9 | 11:14 Numpad 5**\n"
+        f"🔔 คงการเตือนเดิมก่อนเกิด 30 วินาทีและเวลาเกิดจริง\n"
         f"🔊 ใช้เฉพาะห้อง Voice ที่ตั้งด้วย `/setvoice` และต้องมีสมาชิกอยู่ในห้อง\n"
         f"🌐 ภาษาเสียง: ใช้การตั้งค่า TTS เดิม (TH / EN / KO)",
         ephemeral=True,
@@ -12275,9 +12289,30 @@ async def check_weekly_event_notifications():
                 continue
 
             if now.weekday() == 6 and is_inotiawar_enabled(guild.id):
-                # V204: Voice-only 30-second warnings. The half-second loop checks the
-                # scheduled second; a per-date key prevents repeats while the process runs.
                 sunday_date = now.strftime("%Y-%m-%d")
+
+                # V228: Voice-only one-minute alerts at 11:01, 11:04, 11:07, 11:09 and 11:14.
+                # Use the existing /setvoice occupied-room selector and TTS/Voice lifecycle.
+                for slot_key, hour, minute, thai_message in INOTIAWAR_VOICE_ONE_MINUTE_PREALERT_SCHEDULE:
+                    if now.hour == hour and now.minute == minute:
+                        event_key = f"inotiawar-voice-prealert-60:{guild.id}:{sunday_date}:{slot_key}"
+                        if event_key in inotiawar_last_fired_keys:
+                            continue
+                        inotiawar_last_fired_keys.add(event_key)
+                        event_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                        await _weekly_event_voice_announce(
+                            guild,
+                            f"Inotia War:{slot_key}",
+                            {"th": thai_message, "en": None, "ko": None},
+                            event_key,
+                        )
+                        print(
+                            f"🔊 Inotia War 1-minute Voice pre-alert triggered | guild={guild.name} | "
+                            f"slot={slot_key} | scheduled={hour:02d}:{minute:02d}:00 Asia/Bangkok",
+                            flush=True,
+                        )
+
+                # V204: preserve the original Voice-only 30-second warnings.
                 for slot_key, hour, minute, second, thai_message in INOTIAWAR_VOICE_PREALERT_SCHEDULE:
                     if now.hour == hour and now.minute == minute and now.second >= second:
                         event_key = f"inotiawar-voice-prealert:{guild.id}:{sunday_date}:{slot_key}"
@@ -14786,7 +14821,7 @@ async def _autoattendance_find_or_create_for_schedule(
     return True
 
 
-async def _weekly_guild_event_attendance_tick(now: datetime, root: dict) -> None:
+async def _weekly_guild_event_attendance_tick_unlocked(now: datetime, root: dict) -> None:
     """Create one Weekly Guild Events attendance panel on Wednesday/Sunday from 12:00-13:00."""
     if now.weekday() not in {2, 6}:
         return
@@ -14916,6 +14951,12 @@ async def _weekly_guild_event_attendance_tick(now: datetime, root: dict) -> None
                         "panel_delivery_queued_at": _attendance_now_iso(),
                     },
                 )
+
+
+async def _weekly_guild_event_attendance_tick(now: datetime, root: dict) -> None:
+    """Serialize scheduled Weekly Guild generation against the admin disable operation."""
+    async with weekly_guild_attendance_toggle_lock:
+        await _weekly_guild_event_attendance_tick_unlocked(now, root)
 
 
 async def _autoattendance_tick(now: datetime, root: dict) -> None:
@@ -15341,10 +15382,93 @@ async def autoattendance_command(interaction: discord.Interaction, enabled: bool
     )
 
 
+async def _close_active_weekly_guild_activities(guild: discord.Guild) -> dict:
+    """Close currently open Weekly Guild check-in activities after /weeklyguild false.
+
+    Reads only the guild's bounded recent Attendance window (same 20-record cap as the
+    existing listener), merges the existing in-memory snapshot, and closes matching
+    records through the established close_raid_activity path. It does not touch Boss
+    Attendance activities or any Boss/Firebase schedule data.
+    """
+    result = {
+        "found": 0,
+        "closed": 0,
+        "failed": 0,
+        "scan_ok": True,
+    }
+    guild_key = str(guild.id)
+    candidates = {}
+
+    try:
+        cached_root = await _get_attendance_lifecycle_root()
+        cached_guild = cached_root.get(guild_key, {}) if isinstance(cached_root, dict) else {}
+        if isinstance(cached_guild, dict):
+            candidates.update({str(k): v for k, v in cached_guild.items() if isinstance(v, dict)})
+    except Exception as exc:
+        print(f"⚠️ /weeklyguild cache snapshot unavailable | guild={guild.id} | {exc!r}", flush=True)
+
+    try:
+        query = (
+            db.reference(f"raid_attendance/{guild_key}")
+            .order_by_child("attack_at")
+            .limit_to_last(ATTENDANCE_RECENT_ACTIVITIES_PER_GUILD)
+        )
+        persisted = await asyncio.wait_for(asyncio.to_thread(query.get), timeout=8)
+        _record_firebase_transfer("raid_attendance.weeklyguild_disable_bounded_read", persisted, "read")
+        if isinstance(persisted, dict):
+            candidates.update({str(k): v for k, v in persisted.items() if isinstance(v, dict)})
+        elif persisted is None:
+            # An empty bounded query is a valid result, not a scan failure.
+            pass
+    except Exception as exc:
+        result["scan_ok"] = False
+        print(
+            f"⚠️ /weeklyguild active Attendance scan failed | guild={guild.id} | "
+            f"using_cached_candidates={len(candidates)} | error={exc!r}",
+            flush=True,
+        )
+
+    for activity_id, activity in candidates.items():
+        if not isinstance(activity, dict):
+            continue
+        source = str(activity.get("source") or "").strip().lower()
+        event_name = str(activity.get("event_name") or "").strip().casefold()
+        is_weekly = (
+            bool(activity.get("weekly_guild_event"))
+            or source == "weekly_guild_event"
+            or event_name == "weekly guild events"
+            or str(activity_id).startswith("weekly_guild_event_")
+        )
+        if not is_weekly:
+            continue
+        if str(activity.get("status") or "").strip().lower() == "closed":
+            continue
+
+        result["found"] += 1
+        closed = await close_raid_activity(
+            guild,
+            str(activity_id),
+            reason="weeklyguild-manual-disable",
+            fetch_attempts=2,
+        )
+        if closed is True:
+            result["closed"] += 1
+        elif closed is None:
+            result["failed"] += 1
+
+    print(
+        f"🔒 /weeklyguild disable active attendance reconciliation | guild={guild.name} | "
+        f"found={result['found']} | closed={result['closed']} | failed={result['failed']} | "
+        f"scan_ok={result['scan_ok']}",
+        flush=True,
+    )
+    return result
+
+
 @bot.tree.command(name="weeklyguild", description="เปิดหรือปิดการสร้างกิจกรรมเช็คชื่อ Weekly Guild Events")
 @app_commands.describe(enabled="True = เปิดสร้างกิจกรรมเช็คชื่อวันพุธ/อาทิตย์, False = ปิด")
 async def weeklyguild_command(interaction: discord.Interaction, enabled: bool):
-    """Server Owner-only switch for Weekly Guild Event Attendance generation."""
+    """Server Owner-only Weekly Guild switch with active-panel closure on disable."""
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await _safe_interaction_send_message(
             interaction, "❌ คำสั่งนี้ใช้ได้เฉพาะภายใน Server เท่านั้น", ephemeral=True
@@ -15369,47 +15493,67 @@ async def weeklyguild_command(interaction: discord.Interaction, enabled: bool):
         return
 
     enabled_value = bool(enabled)
-    # Acknowledge within Discord's interaction window before the Firebase write.
-    # If interaction callbacks are currently restricted, the settings write can still
-    # complete; the guarded follow-up will safely skip instead of sending an expired callback.
-    await _safe_interaction_ack(interaction, ephemeral=True)
-    now_iso = _attendance_now_iso()
-    updates = {
-        "guild_id": guild.id,
-        "weekly_guild_event_enabled": enabled_value,
-        "weekly_guild_event_updated_by": str(interaction.user.id),
-        "weekly_guild_event_updated_at": now_iso,
-    }
-    try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
-                db.reference(f"attendance_config/{guild_key}").update,
-                updates,
-            ),
-            timeout=8,
-        )
-    except Exception as exc:
+    # ACK once within Discord's 3-second deadline. After processing, PATCH the original
+    # deferred response instead of POSTing a new follow-up webhook message (the route
+    # which produced the reported interaction-followup 429).
+    ack_ok = await _safe_interaction_ack(interaction, ephemeral=True)
+    if not ack_ok:
         print(
-            f"❌ /weeklyguild Firebase save failed | guild={guild.id} | "
-            f"enabled={enabled_value} | error={exc!r}",
+            f"⚠️ /weeklyguild initial ACK unavailable | guild={guild.id} | "
+            f"enabled={enabled_value} | persistence will continue without a second ACK attempt",
             flush=True,
         )
-        await guarded_interaction_followup_send(
-            interaction,
-            "interaction-followup",
-            "❌ บันทึก Weekly Guild Event setting ลง Firebase ไม่สำเร็จ",
-            ephemeral=True,
-        )
-        return
 
-    with schedule_lock:
-        cached = dict(attendance_config.get(guild_key) or {})
-        cached.update(current)
-        cached.update(updates)
-        attendance_config[guild_key] = cached
-        snapshot = {str(k): dict(v) for k, v in (attendance_config or {}).items() if isinstance(v, dict)}
-    await asyncio.to_thread(set_db_value, "attendance_config", snapshot)
-    await asyncio.to_thread(save_json_local, "attendance_config.json", snapshot)
+    close_result = {"found": 0, "closed": 0, "failed": 0, "scan_ok": True}
+    async with weekly_guild_attendance_toggle_lock:
+        now_iso = _attendance_now_iso()
+        updates = {
+            "guild_id": guild.id,
+            "weekly_guild_event_enabled": enabled_value,
+            "weekly_guild_event_updated_by": str(interaction.user.id),
+            "weekly_guild_event_updated_at": now_iso,
+        }
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    db.reference(f"attendance_config/{guild_key}").update,
+                    updates,
+                ),
+                timeout=8,
+            )
+        except Exception as exc:
+            print(
+                f"❌ /weeklyguild Firebase save failed | guild={guild.id} | "
+                f"enabled={enabled_value} | error={exc!r}",
+                flush=True,
+            )
+            if ack_ok:
+                await guarded_interaction_edit_original(
+                    interaction,
+                    "weeklyguild-original-response",
+                    content="❌ บันทึก Weekly Guild Event setting ลง Firebase ไม่สำเร็จ",
+                )
+            return
+
+        # Publish the persisted switch to the same in-memory config read by the 2s scheduler.
+        with schedule_lock:
+            cached = dict(attendance_config.get(guild_key) or {})
+            cached.update(current)
+            cached.update(updates)
+            attendance_config[guild_key] = cached
+            snapshot = {
+                str(k): dict(v)
+                for k, v in (attendance_config or {}).items()
+                if isinstance(v, dict)
+            }
+        await asyncio.to_thread(set_db_value, "attendance_config", snapshot)
+        await asyncio.to_thread(save_json_local, "attendance_config.json", snapshot)
+
+        if not enabled_value:
+            # Closing current Weekly Guild attendance is part of disabling the feature.
+            # The close helper updates RTDB status first, disables panel buttons, refreshes
+            # the embed and posts the established summary. Boss attendance is excluded.
+            close_result = await _close_active_weekly_guild_activities(guild)
 
     if enabled_value:
         message = (
@@ -15419,14 +15563,44 @@ async def weeklyguild_command(interaction: discord.Interaction, enabled: bool):
     else:
         message = (
             "✅ ปิด Weekly Guild Event Attendance แล้ว\n"
-            "ระบบจะไม่สร้างกิจกรรมเช็คชื่อ Weekly Guild รอบใหม่ แต่กิจกรรมที่เปิดอยู่จะยังปิดตามเวลาที่กำหนด"
+            "ระบบจะไม่สร้างกิจกรรมเช็คชื่อ Weekly Guild รอบใหม่\n"
+            f"🔒 ปิดกิจกรรมเช็คชื่อที่ยังเปิดอยู่: **{close_result['closed']} รายการ**"
         )
-    await guarded_interaction_followup_send(
-        interaction, "interaction-followup", message, ephemeral=True
-    )
+        if close_result["found"] == 0 and close_result["scan_ok"]:
+            message += "\nℹ️ ไม่พบกิจกรรม Weekly Guild ที่ยังเปิดเช็คชื่ออยู่"
+        if close_result["failed"]:
+            message += (
+                f"\n⚠️ ปิดกิจกรรมไม่สำเร็จ {close_result['failed']} รายการ "
+                "โปรดตรวจ Log: /weeklyguild active attendance reconciliation"
+            )
+        if not close_result["scan_ok"]:
+            message += "\n⚠️ อ่านรายการ Attendance ได้ไม่ครบ จึงควรตรวจ Firebase/Log อีกครั้ง"
+
+    if ack_ok:
+        edit_result = await guarded_interaction_edit_original(
+            interaction,
+            "weeklyguild-original-response",
+            content=message,
+        )
+        if edit_result is None:
+            print(
+                f"⚠️ /weeklyguild persisted but original interaction response edit was deferred/rejected | "
+                f"guild={guild.id} | enabled={enabled_value} | closed={close_result['closed']} | "
+                "no follow-up POST or immediate retry attempted",
+                flush=True,
+            )
+    else:
+        print(
+            f"⚠️ /weeklyguild persisted but no interaction response could be delivered | "
+            f"guild={guild.id} | enabled={enabled_value} | closed={close_result['closed']}",
+            flush=True,
+        )
+
     print(
         f"⚙️ Weekly Guild Event Attendance {'ENABLED' if enabled_value else 'DISABLED'} | "
-        f"guild={guild.name} | by={interaction.user.id}",
+        f"guild={guild.name} | by={interaction.user.id} | "
+        f"active_found={close_result['found']} | active_closed={close_result['closed']} | "
+        f"close_failed={close_result['failed']} | scan_ok={close_result['scan_ok']}",
         flush=True,
     )
 
@@ -15801,8 +15975,8 @@ def validate_runtime_integrity():
         "boss_autocomplete", "get_notification_mentions", "save_boss_notification_flags",
         "check_bf_notifications", "check_library_boss_notifications", "check_boss_notifications",
         "update_live_embed", "check_auto_disconnect", "check_weekly_event_notifications", "boss_time_slash", "generate_boss_time_summary",
-        "weeklyguild_command",
-        "inotiawar_command", "_weekly_guild_event_attendance_tick",
+        "weeklyguild_command", "_close_active_weekly_guild_activities",
+        "inotiawar_command", "_weekly_guild_event_attendance_tick", "_weekly_guild_event_attendance_tick_unlocked",
         "_queue_weekly_event_public_notifications", "queue_discord_user_weekly_event_notifications",
         "flush_pending_weekly_event_rest_notifications_once", "flush_pending_weekly_event_dms_once",
     ]
@@ -15811,11 +15985,11 @@ def validate_runtime_integrity():
         raise RuntimeError("V46 integrity check failed; missing functions: " + ", ".join(missing))
     direct = [cmd.name for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Command)]
     if len(direct) != 22:
-        raise RuntimeError(f"V225 integrity check failed; expected 22 direct slash commands, found {len(direct)}")
+        raise RuntimeError(f"V228 integrity check failed; expected 22 direct slash commands, found {len(direct)}")
     group = next((cmd for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Group) and cmd.name == "add"), None)
     if group is None or not any(sub.name == "boss" for sub in group.commands):
         raise RuntimeError("V79 integrity check failed; /add boss subcommand missing")
-    print("✅ V225 integrity check passed | 22 direct + /add boss = 23 command paths | Weekly Guild Attendance toggle enabled", flush=True)
+    print("✅ V228 integrity check passed | 22 direct + /add boss = 23 command paths | Weekly Guild disable closes active panels | Inotia War one-minute Voice alerts registered", flush=True)
 
 
 async def run_bot_with_backoff(token: str):
