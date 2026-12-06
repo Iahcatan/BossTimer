@@ -83,7 +83,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06 | BASE=V227_DAVE_DEPENDENCY_AND_BF_VOICE_LOG_FIX_2026-11-05"
+NOTICE_BF_PATCH_VERSION = "V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06 | BASE=V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -2919,6 +2919,7 @@ INOTIAWAR_CONFIG_FILE = "inotiawar_config.json"
 INOTIAWAR_CONFIG_FIREBASE_PATH = "inotiawar_config"
 inotiawar_config = {}  # guild_id -> {guild_id, enabled, updated_by, updated_at}
 inotiawar_last_fired_keys = set()
+weekly_event_voice_announcement_tasks = set()
 weekly_event_lock = asyncio.Lock()
 WEEKLY_EVENT_TIMEZONE = TZ_THAI
 
@@ -2951,7 +2952,7 @@ INOTIAWAR_VOICE_ONE_MINUTE_PREALERT_SCHEDULE = (
     ("boss_four_1_pre60", 11, 4, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 1, 3, 7 และ 9"),
     ("boss_mid_2_pre60", 11, 7, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 4 และ 6"),
     ("boss_four_2_pre60", 11, 9, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 1, 3, 7 และ 9"),
-    ("boss_final_pre60", 11, 14, "อีก 1 นาที บอสจะสุ่มเกิดที่ Numpad 5"),
+    ("boss_final_pre60", 11, 14, "อีก 1 นาที บอสจะเกิดที่ Numpad 5"),
 )
 
 INOTIAWAR_MESSAGES = {
@@ -8837,6 +8838,26 @@ def get_occupied_voice_channels(guild: discord.Guild):
     ]
 
 
+def _get_bf_voice_targets(guild: discord.Guild):
+    """Prefer occupied /setvoice targets; fall back to any occupied Guild Voice room.
+
+    This is deliberately limited to Battlefield warnings. Other Boss and Dashboard
+    confirmation selectors keep their existing /setvoice-only behavior.
+    """
+    configured = get_configured_voice_channels(guild)
+    configured_occupied = [
+        channel for channel in configured
+        if any(not member.bot for member in (getattr(channel, "members", []) or []))
+    ]
+    if configured_occupied:
+        return configured, configured_occupied, "setvoice"
+
+    guild_occupied = get_occupied_voice_channels(guild)
+    if guild_occupied:
+        return configured, guild_occupied, "guild-occupied-fallback"
+    return configured, [], "no-occupied-voice-channel"
+
+
 async def ensure_configured_voice(guild: discord.Guild):
     """Legacy compatibility: configured Voice is ON-DEMAND, never persistent."""
     return None
@@ -9939,6 +9960,14 @@ async def on_ready():
 
     is_bot_ready = True
     loop = bot_event_loop
+    enabled_inotiawar_guilds = [guild.name for guild in bot.guilds if is_inotiawar_enabled(guild.id)]
+    print(
+        f"🗓️ INOTIAWAR VOICE SCHEDULER ARMED | timezone=Asia/Bangkok | sunday_only=True | "
+        f"enabled_guilds={','.join(enabled_inotiawar_guilds) if enabled_inotiawar_guilds else 'none'} | "
+        "one_minute=11:01,11:04,11:07,11:09,11:14 | pre30=11:01:30,11:04:30,11:07:30,11:09:30,11:14:30 | "
+        "voice_scope=all-human-occupied-guild-voice-channels | occupancy_wait=15s",
+        flush=True,
+    )
 
     # Drain in-memory Dashboard confirmations that arrived while Gateway was unavailable.
     if _pending_voice_confirmations:
@@ -10627,7 +10656,7 @@ async def inotiawar_command(interaction: discord.Interaction, status: app_comman
         f"🕐 เวลาแจ้งเตือนหลัก: **10:50, 11:00, 11:02, 11:05, 11:08, 11:10, 11:15 น. (เวลาไทย)**\n"
         f"🔔 เตือนล่วงหน้า 1 นาที: **11:01 Numpad 4,6 | 11:04 Numpad 1,3,7,9 | 11:07 Numpad 4,6 | 11:09 Numpad 1,3,7,9 | 11:14 Numpad 5**\n"
         f"🔔 คงการเตือนเดิมก่อนเกิด 30 วินาทีและเวลาเกิดจริง\n"
-        f"🔊 ใช้เฉพาะห้อง Voice ที่ตั้งด้วย `/setvoice` และต้องมีสมาชิกอยู่ในห้อง\n"
+        f"🔊 ประกาศในทุกห้อง Voice ของเซิร์ฟเวอร์ที่มีสมาชิกจริงอยู่ในห้อง\n"
         f"🌐 ภาษาเสียง: ใช้การตั้งค่า TTS เดิม (TH / EN / KO)",
         ephemeral=True,
     )
@@ -10713,10 +10742,13 @@ async def check_bf_notifications():
         if 0 < seconds_until_warning <= BF_TTS_PREWARM_LEAD_SECONDS:
             for guild in list(bot.guilds):
                 try:
-                    configured = get_configured_voice_channels(guild)
-                    occupied = [ch for ch in configured if any(not m.bot for m in ch.members)]
-                except Exception:
-                    occupied = []
+                    configured, occupied, target_source = _get_bf_voice_targets(guild)
+                except Exception as exc:
+                    configured, occupied, target_source = [], [], "target-selection-error"
+                    print(
+                        f"⚠️ BF VOICE TARGET DISCOVERY FAILED | guild={guild.name} | {exc!r}",
+                        flush=True,
+                    )
                 if not occupied:
                     continue
                 cache_key = (trigger_key, int(guild.id))
@@ -10733,7 +10765,8 @@ async def check_bf_notifications():
                     bf_tts_prewarm_attempted.add(cache_key)
                     print(
                         f"🔥 BF TTS PREWARM | guild={guild.name} | next={next_bf_time} | "
-                        f"warning_in={seconds_until_warning:.2f}s | rooms={len(occupied)} | once_per_trigger=True",
+                        f"warning_in={seconds_until_warning:.2f}s | rooms={len(occupied)} | "
+                        f"target_source={target_source} | once_per_trigger=True",
                         flush=True,
                     )
                     task = asyncio.create_task(
@@ -10760,10 +10793,13 @@ async def check_bf_notifications():
 
         for guild in list(bot.guilds):
             try:
-                configured = get_configured_voice_channels(guild)
-                occupied = [ch for ch in configured if any(not m.bot for m in ch.members)]
-            except Exception:
-                configured, occupied = [], []
+                configured, occupied, target_source = _get_bf_voice_targets(guild)
+            except Exception as exc:
+                configured, occupied, target_source = [], [], "target-selection-error"
+                print(
+                    f"⚠️ BF VOICE TARGET DISCOVERY FAILED | guild={guild.name} | {exc!r}",
+                    flush=True,
+                )
             undelivered = [
                 ch for ch in occupied
                 if _bf_voice_room_key(trigger_key, guild.id, ch.id) not in bf_voice_room_completed
@@ -10786,8 +10822,9 @@ async def check_bf_notifications():
                 if now_mono - bf_voice_diag_last_ts.get(wait_key, 0.0) >= 60.0:
                     bf_voice_diag_last_ts[wait_key] = now_mono
                     print(
-                        f"⏭️ BF VOICE SKIP | guild={guild.name} | no occupied /setvoice rooms at warning boundary | "
-                        "no late voice retry",
+                        f"⏭️ BF VOICE SKIP | guild={guild.name} | no occupied Voice channel at warning boundary | "
+                        f"configured_setvoice={len(configured)} | guild_voice_channels={len(guild.voice_channels)} | "
+                        f"target_source={target_source} | no late voice retry",
                         flush=True,
                     )
             elif not undelivered:
@@ -10804,7 +10841,8 @@ async def check_bf_notifications():
                 _boss_voice_stage_inflight.add(voice_task_key)
                 print(
                     f"📢 Schedule BF VOICE task | guild={guild.name} | next={next_bf_time} | "
-                    f"occupied={len(undelivered)} | seconds_until_warning={seconds_until_warning:.3f}",
+                    f"occupied={len(undelivered)} | target_source={target_source} | "
+                    f"seconds_until_warning={seconds_until_warning:.3f}",
                     flush=True,
                 )
                 asyncio.create_task(
@@ -10947,8 +10985,7 @@ async def _run_bf_voice_for_guild(guild: discord.Guild, trigger_key: str, second
     voice_started_at = time.monotonic()
     prepared_files = None
     try:
-        configured = get_configured_voice_channels(guild)
-        occupied = [ch for ch in configured if any(not m.bot for m in ch.members)]
+        configured, occupied, target_source = _get_bf_voice_targets(guild)
         undelivered = [
             ch for ch in occupied
             if _bf_voice_room_key(trigger_key, guild.id, ch.id) not in bf_voice_room_completed
@@ -10957,7 +10994,8 @@ async def _run_bf_voice_for_guild(guild: discord.Guild, trigger_key: str, second
             if not occupied:
                 print(
                     f"⏭️ BF VOICE SKIP NOW EMPTY | guild={guild.name} | trigger={trigger_key} | "
-                    "no occupied /setvoice room at warning boundary",
+                    f"no occupied Voice channel | configured_setvoice={len(configured)} | "
+                    f"guild_voice_channels={len(guild.voice_channels)} | target_source={target_source}",
                     flush=True,
                 )
             else:
@@ -11022,7 +11060,7 @@ async def _run_bf_voice_for_guild(guild: discord.Guild, trigger_key: str, second
                 results.append(False)
                 print(f"❌ BF VOICE ERROR | guild={guild.name}/{room.name} | {exc}", flush=True)
 
-        current_occupied_rooms = [ch for ch in configured if any(not m.bot for m in ch.members)]
+        _, current_occupied_rooms, current_target_source = _get_bf_voice_targets(guild)
         current_delivered = sum(
             1 for room in current_occupied_rooms
             if _bf_voice_room_key(trigger_key, guild.id, room.id) in bf_voice_room_completed
@@ -11033,7 +11071,7 @@ async def _run_bf_voice_for_guild(guild: discord.Guild, trigger_key: str, second
             last_bf_notified_hour = trigger_key
         print(
             f"✅ BF VOICE COMPLETE | guild={guild.name} | success={sum(1 for x in results if x)}/{len(results)} | "
-            f"delivered={current_delivered}/{len(current_occupied_rooms)} | "
+            f"delivered={current_delivered}/{len(current_occupied_rooms)} | target_source={current_target_source} | "
             f"boundary_lag={max(0.0, -seconds_until_warning):.3f}s | "
             f"trigger_to_complete={time.monotonic() - voice_started_at:.2f}s",
             flush=True,
@@ -12215,26 +12253,48 @@ async def update_live_embed():
 
 
 async def _weekly_event_voice_announce(
-    guild: discord.Guild, event_name: str, texts: dict, event_key: str
+    guild: discord.Guild,
+    event_name: str,
+    texts: dict,
+    event_key: str,
+    *,
+    include_all_occupied: bool = False,
 ) -> bool:
-    """Announce only in occupied /setvoice rooms. Empty rooms are not retried later."""
+    """Announce in occupied Voice rooms using an explicit event-specific scope.
+
+    Inotia War passes include_all_occupied=True to honor its all-occupied-room
+    requirement. Other weekly events retain the previous /setvoice-only behavior.
+    """
     if not guild or not is_bot_ready:
         return False
     if SKYNET_RUNTIME_ROLE == "bot" and not discord_rest_runtime_lease_owned:
         return False
 
     configured = get_configured_voice_channels(guild)
-    occupied = [
-        ch for ch in configured
-        if any(not member.bot for member in (getattr(ch, "members", []) or []))
-    ]
+    if include_all_occupied:
+        occupied = get_occupied_voice_channels(guild)
+        target_scope = "all-occupied-guild-voice-channels"
+    else:
+        occupied = [
+            ch for ch in configured
+            if any(not member.bot for member in (getattr(ch, "members", []) or []))
+        ]
+        target_scope = "occupied-setvoice-channels"
     if not occupied:
         print(
-            f"⏭️ Weekly voice event skipped: no occupied /setvoice room | "
-            f"guild={guild.name} | event={event_name} | key={event_key}",
+            f"⏭️ Weekly voice event skipped: no occupied Voice room | "
+            f"guild={guild.name} | event={event_name} | key={event_key} | "
+            f"scope={target_scope} | configured_setvoice={len(configured)} | "
+            f"guild_voice_channels={len(guild.voice_channels)}",
             flush=True,
         )
         return False
+    print(
+        f"🎯 Weekly voice targets | guild={guild.name} | event={event_name} | "
+        f"scope={target_scope} | channels={','.join(ch.name for ch in occupied)} | "
+        f"humans={sum(1 for ch in occupied for member in ch.members if not member.bot)}",
+        flush=True,
+    )
 
     prepared = await _tts_generate_files(
         texts.get("th"), texts.get("en"), texts.get("ko"), guild.id
@@ -12272,6 +12332,139 @@ async def _weekly_event_voice_announce(
     return success_count > 0
 
 
+async def _run_inotiawar_one_minute_prealert(
+    guild: discord.Guild,
+    slot_key: str,
+    thai_message: str,
+    event_key: str,
+    *,
+    wait_for_occupancy_seconds: float = 15.0,
+) -> bool:
+    """Wait briefly for any human-occupied Voice channel, then speak once.
+
+    This is limited to the five Inotia War one-minute alerts. It does not retry
+    TTS, permissions, Voice connection, or DAVE failures; those remain explicit
+    terminal diagnostics to avoid duplicate speech and unnecessary API traffic.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, float(wait_for_occupancy_seconds))
+    first_wait_log = False
+    while True:
+        if not is_bot_ready:
+            print(
+                f"⏭️ Inotia War 1-minute Voice cancelled | guild={guild.name} | slot={slot_key} | bot_not_ready",
+                flush=True,
+            )
+            return False
+        if SKYNET_RUNTIME_ROLE == "bot" and not discord_rest_runtime_lease_owned:
+            print(
+                f"⏭️ Inotia War 1-minute Voice cancelled | guild={guild.name} | slot={slot_key} | gateway_lease_not_owned",
+                flush=True,
+            )
+            return False
+
+        occupied = get_occupied_voice_channels(guild)
+        if occupied:
+            print(
+                f"🎯 Inotia War occupied-room found | guild={guild.name} | slot={slot_key} | "
+                f"attempted_wait={max(0.0, float(wait_for_occupancy_seconds) - max(0.0, deadline - loop.time())):.1f}s | "
+                f"channels={','.join(ch.name for ch in occupied)} | "
+                f"humans={sum(1 for ch in occupied for member in ch.members if not member.bot)}",
+                flush=True,
+            )
+            result = await _weekly_event_voice_announce(
+                guild,
+                f"Inotia War:{slot_key}",
+                {"th": thai_message, "en": None, "ko": None},
+                event_key,
+                include_all_occupied=True,
+            )
+            print(
+                f"🔊 Inotia War 1-minute Voice result | guild={guild.name} | slot={slot_key} | "
+                f"success={result} | voice_attempts=1",
+                flush=True,
+            )
+            return result
+
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            print(
+                f"⏭️ Inotia War 1-minute Voice skipped | guild={guild.name} | slot={slot_key} | "
+                f"no human-occupied Voice channel after {wait_for_occupancy_seconds:.1f}s | "
+                f"configured_setvoice={len(get_configured_voice_channels(guild))} | "
+                f"guild_voice_channels={len(guild.voice_channels)}",
+                flush=True,
+            )
+            return False
+        if not first_wait_log:
+            first_wait_log = True
+            print(
+                f"⏳ Inotia War waiting for occupied Voice room | guild={guild.name} | "
+                f"slot={slot_key} | wait_limit={wait_for_occupancy_seconds:.1f}s | "
+                "scope=all-guild-voice-channels",
+                flush=True,
+            )
+        await asyncio.sleep(min(1.0, remaining))
+
+
+async def _run_weekly_event_voice_announcement_task(
+    guild: discord.Guild,
+    event_name: str,
+    texts: dict,
+    event_key: str,
+    *,
+    include_all_occupied: bool = False,
+):
+    """Run a scheduled weekly Voice announcement outside the timing loop."""
+    try:
+        success = await _weekly_event_voice_announce(
+            guild,
+            event_name,
+            texts,
+            event_key,
+            include_all_occupied=include_all_occupied,
+        )
+        print(
+            f"🔊 Weekly voice announcement task result | guild={guild.name} | "
+            f"event={event_name} | success={success}",
+            flush=True,
+        )
+        return success
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(
+            f"❌ Weekly voice announcement task failed | guild={guild.name} | "
+            f"event={event_name} | {type(exc).__name__}: {exc!r}",
+            flush=True,
+        )
+        return False
+
+
+def _queue_weekly_event_voice_announcement(
+    guild: discord.Guild,
+    event_name: str,
+    texts: dict,
+    event_key: str,
+    *,
+    include_all_occupied: bool = False,
+):
+    """Queue a scheduled Voice task without blocking the 0.5-second clock loop."""
+    task = asyncio.create_task(
+        _run_weekly_event_voice_announcement_task(
+            guild,
+            event_name,
+            texts,
+            event_key,
+            include_all_occupied=include_all_occupied,
+        ),
+        name=f"weekly-voice-{guild.id}-{event_key}",
+    )
+    weekly_event_voice_announcement_tasks.add(task)
+    task.add_done_callback(weekly_event_voice_announcement_tasks.discard)
+    return task
+
+
 @tasks.loop(seconds=0.5)
 async def check_weekly_event_notifications():
     """Run fixed weekly Voice + Discord text/DM alerts at exact Thailand time."""
@@ -12291,8 +12484,8 @@ async def check_weekly_event_notifications():
             if now.weekday() == 6 and is_inotiawar_enabled(guild.id):
                 sunday_date = now.strftime("%Y-%m-%d")
 
-                # V228: Voice-only one-minute alerts at 11:01, 11:04, 11:07, 11:09 and 11:14.
-                # Use the existing /setvoice occupied-room selector and TTS/Voice lifecycle.
+                # V229: Voice-only one-minute alerts at 11:01, 11:04, 11:07, 11:09 and 11:14.
+                # Use every occupied Guild Voice channel, with a short occupancy wait and the existing TTS/Voice lifecycle.
                 for slot_key, hour, minute, thai_message in INOTIAWAR_VOICE_ONE_MINUTE_PREALERT_SCHEDULE:
                     if now.hour == hour and now.minute == minute:
                         event_key = f"inotiawar-voice-prealert-60:{guild.id}:{sunday_date}:{slot_key}"
@@ -12300,15 +12493,17 @@ async def check_weekly_event_notifications():
                             continue
                         inotiawar_last_fired_keys.add(event_key)
                         event_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                        await _weekly_event_voice_announce(
-                            guild,
-                            f"Inotia War:{slot_key}",
-                            {"th": thai_message, "en": None, "ko": None},
-                            event_key,
+                        asyncio.create_task(
+                            _run_inotiawar_one_minute_prealert(
+                                guild, slot_key, thai_message, event_key,
+                                wait_for_occupancy_seconds=15.0,
+                            ),
+                            name=f"inotiawar-voice-pre60-{guild.id}-{slot_key}-{sunday_date}",
                         )
                         print(
-                            f"🔊 Inotia War 1-minute Voice pre-alert triggered | guild={guild.name} | "
-                            f"slot={slot_key} | scheduled={hour:02d}:{minute:02d}:00 Asia/Bangkok",
+                            f"🔊 Inotia War 1-minute Voice pre-alert queued | guild={guild.name} | "
+                            f"slot={slot_key} | scheduled={hour:02d}:{minute:02d}:00 Asia/Bangkok | "
+                            "target=all-occupied-voice-channels | occupancy_wait=15s",
                             flush=True,
                         )
 
@@ -12320,14 +12515,15 @@ async def check_weekly_event_notifications():
                             continue
                         inotiawar_last_fired_keys.add(event_key)
                         event_time = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
-                        await _weekly_event_voice_announce(
+                        _queue_weekly_event_voice_announcement(
                             guild,
                             f"Inotia War:{slot_key}",
                             {"th": thai_message, "en": None, "ko": None},
                             event_key,
+                            include_all_occupied=True,
                         )
                         print(
-                            f"🔊 Inotia War 30-second Voice pre-alert triggered | "
+                            f"🔊 Inotia War 30-second Voice pre-alert queued | "
                             f"guild={guild.name} | slot={slot_key} | scheduled={hour:02d}:{minute:02d}:{second:02d} Asia/Bangkok",
                             flush=True,
                         )
@@ -12337,14 +12533,15 @@ async def check_weekly_event_notifications():
                         event_key = f"inotiawar:{guild.id}:{minute_stamp}:{slot_key}"
                         if event_key in inotiawar_last_fired_keys:
                             continue
-                        # One-shot per scheduled minute. Empty Voice rooms are not retried.
+                        # One-shot per scheduled minute. Empty Voice rooms are not retried for the original spawn-time schedule.
                         inotiawar_last_fired_keys.add(event_key)
                         event_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                        await _weekly_event_voice_announce(
+                        _queue_weekly_event_voice_announcement(
                             guild,
                             f"Inotia War:{slot_key}",
                             INOTIAWAR_MESSAGES[slot_key],
                             event_key,
+                            include_all_occupied=True,
                         )
                         # Public role-tag notification and opt-in personal DM use the same
                         # notification settings as Boss alerts and remain behind the REST guard.

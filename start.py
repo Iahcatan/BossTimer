@@ -1,4 +1,4 @@
-# V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06 | BASE=V227_DAVE_DEPENDENCY_AND_BF_VOICE_LOG_FIX_2026-11-05
+# V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06 | BASE=V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06"
+EXPECTED_BOT_PATCH_PREFIX = "V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V228 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V229 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
@@ -79,7 +79,7 @@ def log_voice_dependency_status():
     ):
         log(
             "⚠️ DISCORD VOICE STACK OUTDATED/INCOMPLETE | replace the existing discord.py requirement "
-            "with the V227/V228 requirements.txt Git PR pin and install davey==0.2.0. "
+            "with the V227/V228/V229 requirements.txt Git PR pin and install davey==0.2.0. "
             "Voice announcements will be withheld unless the DAVE media-key readiness gate passes."
         )
 
