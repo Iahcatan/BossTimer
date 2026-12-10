@@ -1,4 +1,4 @@
-# SKYNET V230 - Low-traffic Hive TWOM Notice Monitor
+# SKYNET V231 - Hive Notice Parser & Diagnostics Fix
 # This module is intentionally isolated from Boss Timer, Firebase listeners,
 # TTS, Voice, Attendance, and the existing Discord command callbacks.
 from __future__ import annotations
@@ -67,13 +67,14 @@ class HiveNoticeParseError(HiveNoticeMonitorError):
 
 
 class _HiveHTMLParser(HTMLParser):
-    """Small stdlib-only parser; no browser engine, JavaScript, or CAPTCHA bypass."""
+    """Bounded stdlib parser; reads static HTML only and never executes page scripts."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.visible_text = []
         self.anchors = []
         self.scripts = []
+        self.blocks = []
         self._active_anchor = None
         self._active_script = None
         self._block_stack = []
@@ -91,7 +92,7 @@ class _HiveHTMLParser(HTMLParser):
             self._active_script = []
             return
         if tag in {"tr", "li", "article"}:
-            self._block_stack.append({"tag": tag, "text": [], "anchors": []})
+            self._block_stack.append({"tag": tag, "attrs": attrs, "text": [], "anchors": []})
         if tag == "a":
             self._active_anchor = {
                 "href": attrs.get("href", ""),
@@ -152,6 +153,8 @@ class _HiveHTMLParser(HTMLParser):
                 if self._block_stack[index]["tag"] == tag:
                     block = self._block_stack.pop(index)
                     block_text = _clean_text("\n".join(block["text"]))
+                    block["text"] = block_text
+                    self.blocks.append(block)
                     for item in block["anchors"]:
                         item["block_text"] = block_text
                         self.anchors.append(item)
@@ -199,10 +202,16 @@ def _category_th(value: str) -> str:
 
 
 def _explicit_notice_id(attrs: dict, url: str) -> str:
-    for key in ("data-id", "data-no", "data-idx", "data-notice-id", "data-seq", "id"):
+    for key in ("data-id", "data-no", "data-idx", "data-notice-id", "data-seq", "notice_id", "noticeid"):
         value = str(attrs.get(key, "")).strip()
         if value and len(value) < 100:
             return value
+    # HTML element IDs are often static names such as "notice_list". Only use an
+    # element ID when it looks like a real record identifier.
+    element_id = str(attrs.get("id", "")).strip()
+    if element_id and len(element_id) < 100 and re.fullmatch(r"[A-Za-z0-9_-]{3,80}", element_id):
+        if re.search(r"\d", element_id):
+            return element_id
     try:
         params = parse_qs(urlsplit(url).query)
         for key in ("id", "no", "idx", "seq", "noticeid", "notice_id", "notice_idx", "noticeNo", "notice_no"):
@@ -212,78 +221,167 @@ def _explicit_notice_id(attrs: dict, url: str) -> str:
     except Exception:
         pass
     onclick = str(attrs.get("onclick", ""))
-    match = re.search(r"(?:notice|idx|seq|no|id)[^0-9]{0,8}(\d{3,})", onclick, re.I)
-    return match.group(1) if match else ""
+    for pattern in (
+        r"(?:notice|idx|seq|no|id)[^0-9]{0,12}(\d{2,})",
+        r"(?:view|detail|read|go)[A-Za-z_]*\s*\(\s*['\"]?(\d{2,})",
+    ):
+        match = re.search(pattern, onclick, re.I)
+        if match:
+            return match.group(1)
+    return ""
 
 
-def _extract_items_from_html(body: str) -> tuple[list[dict], str]:
-    parser = _HiveHTMLParser()
-    parser.feed(body or "")
-    full_text = _clean_text("\n".join(parser.visible_text))
-    lower_text = full_text.lower()
-    challenge_markers = (
+def _anchor_target_url(attrs: dict, href: str) -> str:
+    """Return only a same-site URL explicitly present in the markup/handler."""
+    raw_values = [href]
+    for key in ("data-href", "data-url", "data-link", "data-detail-url", "data-target-url"):
+        if attrs.get(key):
+            raw_values.append(str(attrs[key]))
+    onclick = str(attrs.get("onclick", ""))
+    # Extract a literal same-site path from common navigation handlers; do not run JS.
+    for match in re.findall(r"['\"]((?:https?://withhive\.com)?/[^'\"]{1,500})['\"]", onclick, re.I):
+        raw_values.append(match)
+    for raw in raw_values:
+        raw = str(raw or "").strip()
+        if not raw or raw.lower().startswith(("javascript:", "data:")):
+            continue
+        safe = _safe_hive_url(raw)
+        if safe:
+            parsed_safe = urlsplit(safe)
+            is_list_path = parsed_safe.path.rstrip("/") == urlsplit(HIVE_NOTICE_LIST_URL).path.rstrip("/")
+            query = parse_qs(parsed_safe.query)
+            has_record_query = any(
+                key.lower() in {"id", "no", "idx", "seq", "noticeid", "notice_id", "notice_idx", "noticeno", "notice_no"}
+                for key in query
+            )
+            if not is_list_path or has_record_query:
+                return safe
+    return ""
+
+
+def _has_security_challenge(body: str, visible_text: str = "") -> bool:
+    # Inspect raw HTML as well as visible text. Hive/edge verification text can be
+    # placed inside <noscript>, iframes, or hidden markup which the text parser skips.
+    sample = html.unescape((body or "") + "\n" + (visible_text or "")).lower()
+    markers = (
         "please select the checkbox for security procedures",
         "verify you are human",
         "security verification",
         "captcha",
         "cf-chl-",
+        "cf_clearance",
+        "challenge-platform",
         "recaptcha",
         "hcaptcha",
     )
-    has_challenge = any(marker in lower_text for marker in challenge_markers)
+    return any(marker in sample for marker in markers)
 
+
+def _candidate_from_parts(title: str, context: str, url: str, attrs: dict | None = None) -> dict | None:
+    title = _clean_text(title)
+    context = _clean_text(context)
+    if len(title) < 5 or len(title) > 250:
+        return None
+    if title.lower() in {"more", "read more", "검색", "search", "x", "공지사항", "점검", "이벤트", "notice", "event"}:
+        return None
+    attrs = attrs or {}
+    date_text = _date_from_context(context)
+    explicit_id = _explicit_notice_id(attrs, url)
+    # Require notice-specific evidence: a detail route, a row date, or a record ID.
+    path = urlsplit(url).path.lower() if url else ""
+    list_path = urlsplit(HIVE_NOTICE_LIST_URL).path.lower().rstrip("/")
+    route_marker = "" if path.rstrip("/") == list_path else path
+    marker = " ".join([route_marker, str(attrs.get("class", "")), str(attrs.get("onclick", ""))]).lower()
+    if not ("notice" in marker or "board" in marker or "news" in marker or date_text or explicit_id):
+        return None
+    safe_url = _safe_hive_url(url) if url else ""
+    if not safe_url:
+        # If an article row is genuine but its JS click route is opaque, link back to
+        # the public list page rather than inventing a detail URL.
+        safe_url = HIVE_NOTICE_LIST_URL
+    identity_source = explicit_id or f"{title}|{date_text}|{safe_url}"
+    item_id = hashlib.sha256(identity_source.encode("utf-8", errors="replace")).hexdigest()[:24]
+    return {
+        "id": item_id,
+        "title": title[:250],
+        "date": date_text,
+        "category": _category_th(context),
+        "url": safe_url,
+        "context": context[:500],
+    }
+
+
+def _extract_items_from_html(body: str) -> tuple[list[dict], str, dict]:
+    parser = _HiveHTMLParser()
+    parser.feed(body or "")
+    full_text = _clean_text("\n".join(parser.visible_text))
     candidates = []
     seen = set()
+
     for anchor in parser.anchors:
         title = _clean_text(anchor.get("text", ""))
-        raw_href = str(anchor.get("href", "")).strip()
-        url = _safe_hive_url(raw_href)
-        if not title or len(title) < 5 or not url:
-            continue
-        if title.lower() in {"more", "read more", "검색", "search", "x", "공지사항", "점검", "이벤트"}:
-            continue
-        path = urlsplit(url).path.lower()
         attrs = anchor.get("attrs") or {}
-        marker = " ".join([path, str(attrs.get("class", "")), str(attrs.get("onclick", ""))]).lower()
-        # The article href can be a generic notice-detail route; title/date still
-        # make a stable identity when the site does not expose a numeric ID.
-        if not ("notice" in marker or "board" in marker or "game" in marker):
-            continue
-        if path.rstrip("/") == "/notice/game/32":
-            continue
-        start = max(0, int(anchor.get("start", 0)) - 100)
-        end = min(len(full_text), int(anchor.get("end", 0)) + 180)
-        context = _clean_text(anchor.get("block_text") or full_text[start:end])
-        date_text = _date_from_context(context)
-        explicit_id = _explicit_notice_id(attrs, url)
-        identity_source = explicit_id or f"{title}|{date_text}|{url}"
-        item_id = hashlib.sha256(identity_source.encode("utf-8", errors="replace")).hexdigest()[:24]
-        if item_id in seen:
-            continue
-        seen.add(item_id)
-        category = _category_th(context)
-        candidates.append({
-            "id": item_id,
-            "title": title[:250],
-            "date": date_text,
-            "category": category,
-            "url": url,
-            "context": context[:500],
-        })
+        context = _clean_text(anchor.get("block_text") or "")
+        if not context:
+            start = max(0, int(anchor.get("start", 0)) - 120)
+            end = min(len(full_text), int(anchor.get("end", 0)) + 220)
+            context = _clean_text(full_text[start:end])
+        url = _anchor_target_url(attrs, str(anchor.get("href") or ""))
+        if not url:
+            # An href="#" or an onclick-only row may still identify a notice.
+            date_or_id = _date_from_context(context) or _explicit_notice_id(attrs, str(anchor.get("href") or ""))
+            if date_or_id:
+                url = HIVE_NOTICE_LIST_URL
+        item = _candidate_from_parts(title, context, url, attrs)
+        if item and item["id"] not in seen:
+            candidates.append(item)
+            seen.add(item["id"])
 
-    # If a challenge is present together with only obviously stale placeholder rows,
-    # do not treat the page as a valid empty/update result.
-    dated = [x["date"] for x in candidates if x.get("date")]
-    stale_only = bool(dated) and all(date < (datetime.now(HIVE_TZ).date() - timedelta(days=365)).isoformat() for date in dated)
-    if has_challenge and (not candidates or stale_only):
-        raise HiveNoticeAccessChallenge(
-            "Hive ตอบกลับหน้า Security Verification/CAPTCHA หรือข้อมูลรายการประกาศที่ดูเป็นข้อมูลเก่า ระบบจะไม่พยายามข้ามการตรวจสอบ"
-        )
-    if not candidates:
-        raise HiveNoticeParseError(
-            "เข้าถึงหน้าเว็บได้ แต่ไม่พบลิงก์ประกาศที่อ่านได้ อาจมีการเปลี่ยนโครงสร้างหน้าเว็บหรือเนื้อหาโหลดด้วย JavaScript"
-        )
-    return candidates, full_text
+    # Some page revisions render clickable-free table rows. Accept only rows that
+    # contain a real date and a plausible title; this avoids treating menu text as news.
+    generic_labels = {"공지사항", "점검", "이벤트", "notice", "event", "subject", "title", "registration date"}
+    for block in parser.blocks:
+        context = str(block.get("text") or "")
+        date_text = _date_from_context(context)
+        if not date_text:
+            continue
+        row_anchors = block.get("anchors") or []
+        if row_anchors:
+            # Anchored rows were already handled above, including opaque JS hrefs.
+            continue
+        title_candidates = []
+        if not title_candidates:
+            title_candidates = [
+                _clean_text(line) for line in re.split(r"[\n|]+", context)
+                if _clean_text(line) and not _date_from_context(_clean_text(line))
+            ]
+        title = next((x for x in title_candidates if len(x) >= 5 and x.lower() not in generic_labels), "")
+        if not title:
+            continue
+        block_attrs = block.get("attrs") or {}
+        record_url = ""
+        for row_anchor in row_anchors:
+            row_attrs = row_anchor.get("attrs") or {}
+            record_url = _anchor_target_url(row_attrs, str(row_anchor.get("href") or ""))
+            if record_url:
+                break
+        if not record_url:
+            record_url = HIVE_NOTICE_LIST_URL
+        item = _candidate_from_parts(title, context, record_url, block_attrs)
+        if item and item["id"] not in seen:
+            candidates.append(item)
+            seen.add(item["id"])
+
+    diagnostics = {
+        "anchors": len(parser.anchors),
+        "scripts": len(parser.scripts),
+        "rows": len(parser.blocks),
+        "visible_chars": len(full_text),
+        "body_bytes": len((body or "").encode("utf-8", errors="replace")),
+        "has_notice_detail_path": "notice_detail" in (body or "").lower(),
+        "has_security_marker": _has_security_challenge(body or "", full_text),
+    }
+    return candidates, full_text, diagnostics
 
 
 def _extract_detail_text(body: str) -> str:
@@ -334,6 +432,55 @@ def _split_utf8_chunks(text: str, max_bytes: int = MAX_TRANSLATION_CHUNK_BYTES) 
     if current:
         chunks.append(current)
     return chunks
+
+
+def _iter_embedded_json(script_text: str, *, max_fragments: int = 30, max_fragment_chars: int = 500_000):
+    """Yield bounded outermost JSON objects/arrays from inert inline script text."""
+    text_value = str(script_text or "")
+    index = 0
+    yielded = 0
+    while index < len(text_value) and yielded < max_fragments:
+        if text_value[index] not in "[{":
+            index += 1
+            continue
+        start_index = index
+        depth = 0
+        quote = None
+        escaped = False
+        parsed = False
+        stop = min(len(text_value), start_index + max_fragment_chars)
+        for end_index in range(start_index, stop):
+            char = text_value[end_index]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                continue
+            if char in ("'", '"'):
+                quote = char
+                continue
+            if char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth -= 1
+                if depth == 0:
+                    fragment = text_value[start_index:end_index + 1]
+                    try:
+                        value = json.loads(fragment)
+                    except Exception:
+                        break
+                    yield value
+                    yielded += 1
+                    index = end_index + 1
+                    parsed = True
+                    break
+                if depth < 0:
+                    break
+        if not parsed:
+            index = start_index + 1
 
 
 class HiveNoticeMonitor:
@@ -518,32 +665,106 @@ class HiveNoticeMonitor:
                     return items, False, response_headers
             except Exception:
                 pass
-        items, _ = _extract_items_from_html(body)
+        items, visible_text, diagnostics = _extract_items_from_html(body)
+        if not items:
+            # Static JSON/Next/Nuxt bootstrap payloads are parsed as data only;
+            # JavaScript is never executed and no browser engine is launched.
+            script_parser = _HiveHTMLParser()
+            script_parser.feed(body or "")
+            script_items = []
+            for script_text in script_parser.scripts:
+                for payload in _iter_embedded_json(script_text):
+                    script_items.extend(self._items_from_json(payload))
+                    if len(script_items) >= MAX_KNOWN_IDS:
+                        break
+                if script_items:
+                    break
+            if script_items:
+                deduped_script_items = {}
+                for script_item in script_items:
+                    deduped_script_items.setdefault(str(script_item.get("id") or ""), script_item)
+                items = list(deduped_script_items.values())[:MAX_KNOWN_IDS]
+                print(
+                    "📰 HIVE MONITOR embedded JSON parsed | "
+                    f"items={len(items)} | scripts={diagnostics['scripts']} | source=static-script-data",
+                    flush=True,
+                )
+
+        if diagnostics["has_security_marker"]:
+            dated_items = [item.get("date") for item in items if item.get("date")]
+            stale_only = bool(dated_items) and all(
+                date_value < (datetime.now(HIVE_TZ).date() - timedelta(days=365)).isoformat()
+                for date_value in dated_items
+            )
+            if not items or stale_only:
+                raise HiveNoticeAccessChallenge(
+                    "Hive ตอบกลับหน้าตรวจสอบความปลอดภัย หรือแสดงเฉพาะข้อมูลเก่าที่ไม่สามารถยืนยันรายการปัจจุบันได้ "
+                    "ระบบจะไม่พยายามข้าม CAPTCHA/การยืนยันตัวตนของเว็บไซต์"
+                )
+
+        if not items:
+            detail = (
+                f"anchors={diagnostics['anchors']} scripts={diagnostics['scripts']} "
+                f"rows={diagnostics['rows']} visible_chars={diagnostics['visible_chars']} "
+                f"body_bytes={diagnostics['body_bytes']} "
+                f"notice_detail_path={diagnostics['has_notice_detail_path']} "
+                f"security_marker={diagnostics['has_security_marker']} "
+                f"content_type={content_type or 'unknown'}"
+            )
+            print(f"⚠️ HIVE MONITOR HTML parse diagnostics | {detail}", flush=True)
+            if diagnostics["has_security_marker"]:
+                raise HiveNoticeAccessChallenge(
+                    "Hive ตอบกลับหน้าตรวจสอบความปลอดภัย จึงไม่สามารถอ่านรายการประกาศอัตโนมัติได้โดยไม่ผ่านการตรวจสอบของเว็บไซต์"
+                )
+            raise HiveNoticeParseError(
+                "อ่านหน้า Hive ได้ แต่ไม่พบข้อมูลรายการประกาศใน HTML หรือ JSON ที่ฝังอยู่ในหน้าเว็บ "
+                f"({detail})"
+            )
         return items, False, response_headers
 
     def _items_from_json(self, payload):
         found = []
         seen = set()
-        title_keys = ("title", "subject", "noticeTitle", "notice_title")
-        url_keys = ("url", "link", "href", "detailUrl", "detail_url")
-        date_keys = ("date", "createdAt", "created_at", "regDate", "reg_date", "registrationDate")
-        id_keys = ("id", "idx", "seq", "noticeId", "notice_id", "noticeNo")
+        title_keys = ("title", "subject", "noticeTitle", "notice_title", "sj", "notice_subject")
+        url_keys = ("url", "link", "href", "detailUrl", "detail_url", "linkUrl", "viewUrl", "urlPath")
+        date_keys = ("date", "createdAt", "created_at", "regDate", "reg_date", "registrationDate", "registerDate", "regDt", "writeDate")
+        id_keys = ("id", "idx", "seq", "noticeId", "notice_id", "noticeNo", "notice_no")
+        content_keys = ("content", "contents", "body", "description", "desc", "noticeContent", "notice_content")
 
         def walk(node):
             if isinstance(node, dict):
                 title = next((node.get(k) for k in title_keys if isinstance(node.get(k), str) and node.get(k).strip()), "")
                 url_raw = next((node.get(k) for k in url_keys if isinstance(node.get(k), str) and node.get(k).strip()), "")
-                if title and url_raw:
-                    url = _safe_hive_url(url_raw)
+                date_raw = next((node.get(k) for k in date_keys if node.get(k) is not None), "")
+                explicit = next((node.get(k) for k in id_keys if node.get(k) is not None), "")
+                content_raw = next((node.get(k) for k in content_keys if isinstance(node.get(k), str) and node.get(k).strip()), "")
+                # Only accept a title when it has a record ID/date or a same-site detail route.
+                # The main listing-page link alone is navigation, not a notice record.
+                safe_raw_url = _safe_hive_url(url_raw) if url_raw else ""
+                raw_path = urlsplit(safe_raw_url).path.lower() if safe_raw_url else ""
+                list_path = urlsplit(HIVE_NOTICE_LIST_URL).path.lower().rstrip("/")
+                detail_route = bool(safe_raw_url and raw_path.rstrip("/") != list_path and any(
+                    token in raw_path for token in ("notice", "board", "detail", "view")
+                ))
+                has_record_signal = bool(explicit or date_raw)
+                if title and (detail_route or has_record_signal):
+                    url = safe_raw_url if detail_route else HIVE_NOTICE_LIST_URL
+                    if not url and has_record_signal:
+                        url = HIVE_NOTICE_LIST_URL
                     if url:
-                        date_raw = next((node.get(k) for k in date_keys if node.get(k) is not None), "")
-                        explicit = next((node.get(k) for k in id_keys if node.get(k) is not None), "")
                         date_text = _date_from_context(str(date_raw))
                         identity = str(explicit or f"{title}|{date_text}|{url}")
-                        item_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+                        item_id = hashlib.sha256(identity.encode("utf-8", errors="replace")).hexdigest()[:24]
                         if item_id not in seen:
                             seen.add(item_id)
-                            found.append({"id": item_id, "title": str(title)[:250], "date": date_text, "category": "ประกาศ", "url": url, "context": ""})
+                            found.append({
+                                "id": item_id,
+                                "title": str(title)[:250],
+                                "date": date_text,
+                                "category": _category_th(str(node.get("type") or node.get("category") or "")),
+                                "url": url,
+                                "context": _clean_text(str(content_raw or ""))[:500],
+                            })
                 for value in node.values():
                     walk(value)
             elif isinstance(node, list):
@@ -790,10 +1011,17 @@ class HiveNoticeMonitor:
                     if notifications_on:
                         return {"ok": True, "message": f"พบประกาศใหม่ {len(new_items)} รายการ; ส่ง Discord แล้ว {sent_count} รายการ" + (f"; เก็บคิวที่เหลือ {skipped_count} รายการสำหรับรอบถัดไป" if skipped_count else "") + (f"; แปลไม่สำเร็จ {translation_failures} รายการ" if translation_failures else "")}
                     return {"ok": True, "message": f"พบประกาศใหม่ {len(new_items)} รายการ แต่ปิดการแจ้งเตือน จึงบันทึกว่าอ่านแล้วโดยไม่ส่ง Discord"}
-            except (HiveNoticeAccessChallenge, HiveNoticeParseError, HiveNoticeMonitorError) as exc:
+            except HiveNoticeAccessChallenge as exc:
                 self.state["last_checked_at"] = datetime.now(HIVE_TZ).isoformat()
                 self.state["last_error"] = str(exc)[:500]
-                self.state["last_result"] = "website_access_or_parse_error"
+                self.state["last_result"] = "security_verification_required"
+                await self.persist()
+                print(f"🛡️ HIVE MONITOR blocked by site verification | {exc}", flush=True)
+                return {"ok": False, "message": str(exc)}
+            except (HiveNoticeParseError, HiveNoticeMonitorError) as exc:
+                self.state["last_checked_at"] = datetime.now(HIVE_TZ).isoformat()
+                self.state["last_error"] = str(exc)[:500]
+                self.state["last_result"] = "notice_list_parse_failed"
                 await self.persist()
                 print(f"⚠️ HIVE MONITOR stopped safely | {exc}", flush=True)
                 return {"ok": False, "message": str(exc)}

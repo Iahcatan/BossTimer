@@ -84,7 +84,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V230_HIVE_TWOM_WEEKLY_MONITOR_2026-12-10 | BASE=V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06"
+NOTICE_BF_PATCH_VERSION = "V231_HIVE_NOTICE_PARSER_DIAGNOSTIC_FIX_2026-12-10 | BASE=V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -9616,7 +9616,7 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# V230: isolated weekly Hive notice monitor. It uses one dedicated Firebase path,
+# V231: isolated weekly Hive notice monitor. It uses one dedicated Firebase path,
 # no Firebase listener, no second Discord client/Gateway, and no Voice/TTS calls.
 hive_notice_monitor = HiveNoticeMonitor(
     bot=bot,
@@ -16205,7 +16205,13 @@ async def hivenotice_command(
     action: app_commands.Choice[str],
     channel: discord.TextChannel = None,
 ):
-    """V230: manage Hive Notice independently from all legacy Boss/Voice settings."""
+    """V231: manage Hive Notice independently from all legacy Boss/Voice settings."""
+    print(
+        f"📰 HIVE COMMAND CALLBACK ENTERED | action={action.value} | "
+        f"guild={getattr(interaction.guild, 'id', None)} | user={interaction.user.id} | "
+        f"interaction={interaction.id}",
+        flush=True,
+    )
     if not interaction.guild:
         await _safe_interaction_send_message(
             interaction,
@@ -16215,6 +16221,11 @@ async def hivenotice_command(
         return
 
     if not await _safe_interaction_ack(interaction, ephemeral=True):
+        print(
+            f"⏭️ HIVE COMMAND initial ACK was not accepted | action={action.value} | "
+            f"interaction={interaction.id} | callback will not send an unsafe follow-up",
+            flush=True,
+        )
         return
 
     action_value = action.value
@@ -16293,11 +16304,17 @@ async def hivenotice_command(
                 "ควรตรวจ Firebase ก่อน Restart/Deploy เพราะสถานะอาจไม่คงอยู่"
             )
 
-        await guarded_interaction_followup_send(
+        followup_result = await guarded_interaction_followup_send(
             interaction,
             "interaction-followup",
             content=result_message,
             ephemeral=True,
+        )
+        print(
+            f"📰 HIVE COMMAND COMPLETED | action={action_value} | "
+            f"followup_call_returned={'yes' if followup_result is not None else 'no-result-object'} | "
+            f"result_chars={len(result_message)} | interaction={interaction.id}",
+            flush=True,
         )
     except Exception as exc:
         print(f"❌ /hivenotice failed safely | guild={interaction.guild.id} | user={interaction.user.id} | {exc!r}", flush=True)
@@ -16325,11 +16342,11 @@ def validate_runtime_integrity():
         raise RuntimeError("V46 integrity check failed; missing functions: " + ", ".join(missing))
     direct = [cmd.name for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Command)]
     if len(direct) != 23:
-        raise RuntimeError(f"V230 integrity check failed; expected 23 direct slash commands, found {len(direct)}")
+        raise RuntimeError(f"V231 integrity check failed; expected 23 direct slash commands, found {len(direct)}")
     group = next((cmd for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Group) and cmd.name == "add"), None)
     if group is None or not any(sub.name == "boss" for sub in group.commands):
         raise RuntimeError("V79 integrity check failed; /add boss subcommand missing")
-    print("✅ V230 integrity check passed | 23 direct + /add boss = 24 command paths | Hive weekly monitor registered | Legacy Boss/Voice paths preserved", flush=True)
+    print("✅ V231 integrity check passed | 23 direct + /add boss = 24 command paths | Hive weekly monitor registered | Legacy Boss/Voice paths preserved", flush=True)
 
 
 async def run_bot_with_backoff(token: str):
@@ -16711,10 +16728,10 @@ def _run_v47_command_integrity_check():
         print(f"❌ V50 integrity failure | missing symbols: {missing}", flush=True)
         raise RuntimeError(f"V50 integrity failure: {missing}")
     if len(direct_names) != 23:
-        print(f"⚠️ V230 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
+        print(f"⚠️ V231 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
     else:
         print(
-            f"✅ V230 command integrity check passed | 23 direct + /add boss = 24 command paths | "
+            f"✅ V231 command integrity check passed | 23 direct + /add boss = 24 command paths | "
             f"direct={', '.join(direct_names)}",
             flush=True,
         )
