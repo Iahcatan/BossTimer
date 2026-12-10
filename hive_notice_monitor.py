@@ -1,4 +1,4 @@
-# SKYNET V231 - Hive Notice Parser & Diagnostics Fix
+# SKYNET V232 - Hive Manual Notice Link Input
 # This module is intentionally isolated from Boss Timer, Firebase listeners,
 # TTS, Voice, Attendance, and the existing Discord command callbacks.
 from __future__ import annotations
@@ -51,6 +51,8 @@ DEFAULT_STATE = {
     "last_success_at": None,
     "last_error": None,
     "last_result": None,
+    "last_manual_submit_at": None,
+    "last_manual_url": None,
 }
 
 
@@ -179,6 +181,35 @@ def _safe_hive_url(value: str, base: str = HIVE_NOTICE_LIST_URL) -> str:
         return ""
     # Remove fragments only; preserve query parameters that may identify a notice.
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+
+
+def _validate_manual_notice_url(value: str) -> str:
+    """Validate a user-supplied Hive article URL; never accept arbitrary hosts."""
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 1000:
+        raise HiveNoticeMonitorError("กรุณาระบุลิงก์ประกาศ Hive ที่ถูกต้อง (ไม่เกิน 1,000 ตัวอักษร)")
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise HiveNoticeMonitorError("รูปแบบ URL ไม่ถูกต้อง") from exc
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https":
+        raise HiveNoticeMonitorError("ลิงก์ประกาศต้องใช้ HTTPS เท่านั้น")
+    if host not in {"withhive.com", "www.withhive.com"}:
+        raise HiveNoticeMonitorError("อนุญาตเฉพาะลิงก์จาก withhive.com หรือ www.withhive.com เท่านั้น")
+    if parsed.username or parsed.password or (port not in (None, 443)):
+        raise HiveNoticeMonitorError("URL มีข้อมูลผู้ใช้หรือพอร์ตที่ไม่ได้รับอนุญาต")
+    path = re.sub(r"/{2,}", "/", parsed.path or "/").rstrip("/")
+    list_path = urlsplit(HIVE_NOTICE_LIST_URL).path.rstrip("/")
+    query = parse_qs(parsed.query)
+    record_keys = {"id", "no", "idx", "seq", "noticeid", "notice_id", "notice_idx", "noticeno", "notice_no"}
+    has_record_query = any(str(key).lower() in record_keys for key in query)
+    if not (path.lower().startswith("/notice/") or "/notice/" in path.lower()):
+        raise HiveNoticeMonitorError("ลิงก์ต้องเป็นหน้าประกาศ Hive ภายใต้ /notice/ ไม่ใช่หน้าเว็บทั่วไป")
+    if path.lower() == list_path.lower() and not has_record_query:
+        raise HiveNoticeMonitorError("ลิงก์นี้เป็นหน้ารวมประกาศ ไม่ใช่ลิงก์ประกาศรายเรื่อง กรุณาเปิดประกาศแล้วคัดลอก URL จากหน้านั้น")
+    return urlunsplit(("https", host, path or "/", parsed.query, ""))
 
 
 def _date_from_context(value: str) -> str:
@@ -402,6 +433,87 @@ def _extract_detail_text(body: str) -> str:
     result = _clean_text("\n".join(lines))
     # Cap downstream translation/network volume. Full source remains linked.
     return result[:MAX_NOTICE_TEXT_CHARS]
+
+
+def _extract_manual_notice_fields(body: str) -> tuple[str, str]:
+    """Extract a human-readable title/body from a directly supplied article page.
+
+    Reads static HTML metadata, headings, visible text, and inert embedded JSON only.
+    It never executes JavaScript or launches a browser.
+    """
+    raw = str(body or "")
+    title_candidates = []
+
+    # Read Open Graph/title metadata regardless of attribute order.
+    for tag in re.findall(r"<meta\b[^>]*>", raw, flags=re.I | re.S)[:300]:
+        attrs = {}
+        for match in re.finditer(r"([\w:-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s/>]+))", tag):
+            attrs[match.group(1).lower()] = next((x for x in match.groups()[1:] if x is not None), "")
+        key = (attrs.get("property") or attrs.get("name") or "").strip().lower()
+        if key in {"og:title", "twitter:title", "title"} and attrs.get("content"):
+            title_candidates.append(_clean_text(attrs["content"]))
+
+    for tag in ("h1", "h2", "title"):
+        for match in re.findall(rf"<{tag}\b[^>]*>(.*?)</{tag}\s*>", raw, flags=re.I | re.S)[:20]:
+            candidate = _clean_text(re.sub(r"<[^>]+>", " ", match))
+            if candidate:
+                title_candidates.append(candidate)
+
+    source_text = _extract_detail_text(raw)
+    json_title = ""
+    json_content = ""
+    script_parser = _HiveHTMLParser()
+    try:
+        script_parser.feed(raw)
+        inspected = 0
+        for script_text in script_parser.scripts:
+            for payload in _iter_embedded_json(script_text, max_fragments=10, max_fragment_chars=250_000):
+                stack = [payload]
+                while stack and inspected < 5000:
+                    node = stack.pop()
+                    inspected += 1
+                    if isinstance(node, dict):
+                        title_value = next((node.get(k) for k in ("title", "subject", "noticeTitle", "notice_title", "sj") if isinstance(node.get(k), str) and node.get(k).strip()), "")
+                        content_value = next((node.get(k) for k in ("content", "contents", "body", "description", "desc", "noticeContent", "notice_content", "htmlContent") if isinstance(node.get(k), str) and node.get(k).strip()), "")
+                        if title_value and not json_title:
+                            json_title = _clean_text(title_value)
+                        if content_value and len(_clean_text(content_value)) > len(json_content):
+                            json_content = _clean_text(re.sub(r"<[^>]+>", " ", content_value))
+                        stack.extend(list(node.values())[:200])
+                    elif isinstance(node, list):
+                        stack.extend(node[:200])
+            if json_content:
+                break
+    except Exception:
+        pass
+
+    if json_title:
+        title_candidates.insert(0, json_title)
+    if json_content and len(json_content) > len(source_text):
+        source_text = json_content[:MAX_NOTICE_TEXT_CHARS]
+
+    boilerplate = {
+        "the world of magic", "notice/event", "notice event", "notice", "event",
+        "withhive", "hive", "home", "search", "검색", "공지사항",
+    }
+    title = ""
+    for candidate in title_candidates:
+        candidate = re.sub(r"\s*[|｜-]\s*(withhive|hive|the world of magic).*?$", "", candidate, flags=re.I).strip()
+        if 5 <= len(candidate) <= 250 and candidate.lower() not in boilerplate:
+            title = candidate
+            break
+
+    lines = [line.strip() for line in source_text.splitlines() if line.strip()]
+    if not title:
+        title = next((line[:250] for line in lines if 5 <= len(line) <= 250 and line.lower() not in boilerplate and not _date_from_context(line)), "")
+    if not source_text:
+        source_text = "\n".join(lines)
+    if title and source_text:
+        # Avoid showing the page title twice in the same Discord embed.
+        cleaned_lines = [line for line in source_text.splitlines() if _clean_text(line).casefold() != title.casefold()]
+        if cleaned_lines:
+            source_text = _clean_text("\n".join(cleaned_lines))
+    return title[:250], _clean_text(source_text)[:MAX_NOTICE_TEXT_CHARS]
 
 
 def _detect_source_language(text: str) -> str:
@@ -793,6 +905,231 @@ class HiveNoticeMonitor:
             return ""
         return content
 
+    async def _fetch_manual_page(self, session, url: str) -> tuple[str, dict, str]:
+        """Fetch a user-entered Hive article, validating every redirect hop."""
+        current = _validate_manual_notice_url(url)
+        headers = {
+            "User-Agent": "SKYNET-TWOM-Notice-Monitor/1.0 (+https://withhive.com/notice/game/32)",
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.7",
+            "Accept-Language": "ko,en;q=0.8,th;q=0.6",
+        }
+        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS, connect=6, sock_read=8)
+        redirect_codes = {301, 302, 303, 307, 308}
+        for hop in range(4):
+            async with session.get(current, headers=headers, timeout=timeout, allow_redirects=False) as response:
+                if response.status in redirect_codes:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise HiveNoticeMonitorError("Hive ส่ง Redirect โดยไม่มี Location จึงหยุดเพื่อความปลอดภัย")
+                    next_url = _validate_manual_notice_url(urljoin(current, location))
+                    if hop >= 3:
+                        raise HiveNoticeMonitorError("Hive Redirect หลายครั้งเกินขีดจำกัด จึงหยุดโดยไม่ลองซ้ำ")
+                    current = next_url
+                    continue
+                if response.status in {401, 403, 429}:
+                    raise HiveNoticeAccessChallenge(
+                        f"Hive ปฏิเสธการเข้าถึงหน้าประกาศ (HTTP {response.status}); ไม่ข้ามระบบยืนยันตัวตนและไม่ลองซ้ำ"
+                    )
+                if response.status != 200:
+                    raise HiveNoticeMonitorError(f"Hive ตอบ HTTP {response.status}; ไม่ได้ส่ง Request ซ้ำ")
+                data = await response.content.read(MAX_RESPONSE_BYTES + 1)
+                if len(data) > MAX_RESPONSE_BYTES:
+                    raise HiveNoticeMonitorError("หน้าเว็บมีขนาดเกินขีดจำกัด จึงหยุดดาวน์โหลด")
+                charset = response.charset or "utf-8"
+                try:
+                    body = data.decode(charset, errors="replace")
+                except LookupError:
+                    body = data.decode("utf-8", errors="replace")
+                content_type = str(response.headers.get("Content-Type", "")).lower()
+                if _has_security_challenge(body):
+                    raise HiveNoticeAccessChallenge(
+                        "หน้า Hive ต้องผ่าน Security Verification; กรุณาใช้ข้อความประกาศที่คัดลอกจากหน้าเว็บเป็นช่อง notice_text แทน"
+                    )
+                return body, dict(response.headers), current
+        raise HiveNoticeMonitorError("ไม่สามารถยืนยันปลายทาง Redirect ได้")
+
+    async def submit_manual_notice(
+        self,
+        *,
+        url: str,
+        title: str = "",
+        source_text: str = "",
+        guild_id: int | None = None,
+        channel_override_id: int | None = None,
+    ) -> dict:
+        """Send one administrator-submitted notice link without relying on the list page.
+
+        When source_text is supplied by the user, no Hive HTTP request is made;
+        translation and Discord posting still obey the existing monitor toggles.
+        """
+        if not self._loaded:
+            await self.load()
+        try:
+            safe_url = _validate_manual_notice_url(url)
+        except HiveNoticeMonitorError as exc:
+            return {"ok": False, "message": str(exc)}
+
+        if not self.state.get("notifications_enabled"):
+            return {"ok": False, "message": "ปิดการแจ้งเตือน Discord อยู่ กรุณาเปิดก่อนส่งประกาศจากลิงก์"}
+
+        channel_id = channel_override_id or self.state.get("channel_id")
+        configured_guild = self.state.get("guild_id")
+        if guild_id and configured_guild and int(configured_guild) != int(guild_id) and not channel_override_id:
+            return {"ok": False, "message": "ห้องรับประกาศที่บันทึกไว้เป็นคนละเซิร์ฟเวอร์ กรุณาตั้งห้องใหม่ด้วย action=set_channel"}
+        channel = self.bot.get_channel(int(channel_id)) if channel_id else None
+        if channel is None:
+            return {"ok": False, "message": "ยังไม่พบห้องรับประกาศ กรุณาใช้ /hivenotice action=ตั้งค่าห้องรับประกาศ ก่อน"}
+        if guild_id and getattr(getattr(channel, "guild", None), "id", None) != int(guild_id):
+            return {"ok": False, "message": "ห้องรับประกาศไม่ได้อยู่ในเซิร์ฟเวอร์ที่เรียกใช้คำสั่งนี้"}
+
+        supplied_text = _clean_text(re.sub(r"<[^>]+>", " ", str(source_text or "")))
+        supplied_title = _clean_text(str(title or ""))
+        if len(supplied_text) > MAX_NOTICE_TEXT_CHARS:
+            return {"ok": False, "message": f"ข้อความประกาศยาวเกินกำหนด {MAX_NOTICE_TEXT_CHARS} ตัวอักษร กรุณาแบ่งส่งหรือย่อข้อความก่อน"}
+        if supplied_title and len(supplied_title) > 250:
+            return {"ok": False, "message": "หัวข้อประกาศยาวเกิน 250 ตัวอักษร"}
+        if not supplied_text and not supplied_title:
+            # Link-only mode must actually load readable article content.
+            pass
+        elif not supplied_text:
+            return {"ok": False, "message": "กรุณาระบุ notice_text ด้วยเมื่อกรอก notice_title เอง"}
+
+        now = datetime.now(HIVE_TZ)
+        previous = str(self.state.get("last_manual_submit_at") or "").strip()
+        if previous:
+            try:
+                previous_dt = datetime.fromisoformat(previous)
+                if previous_dt.tzinfo is None:
+                    previous_dt = previous_dt.replace(tzinfo=HIVE_TZ)
+                elapsed = (now - previous_dt.astimezone(HIVE_TZ)).total_seconds()
+                if elapsed < MANUAL_CHECK_COOLDOWN_SECONDS:
+                    remaining = max(1, int((MANUAL_CHECK_COOLDOWN_SECONDS - elapsed + 59) // 60))
+                    return {"ok": False, "message": f"จำกัดการส่งลิงก์ด้วยตนเอง 1 ครั้งต่อ 15 นาที กรุณารออีกประมาณ {remaining} นาที"}
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        async with self._run_lock:
+            # Re-check after acquiring the shared lock so simultaneous interactions
+            # cannot bypass the 15-minute manual-request cooldown.
+            now = datetime.now(HIVE_TZ)
+            previous = str(self.state.get("last_manual_submit_at") or "").strip()
+            if previous:
+                try:
+                    previous_dt = datetime.fromisoformat(previous)
+                    if previous_dt.tzinfo is None:
+                        previous_dt = previous_dt.replace(tzinfo=HIVE_TZ)
+                    elapsed = (now - previous_dt.astimezone(HIVE_TZ)).total_seconds()
+                    if elapsed < MANUAL_CHECK_COOLDOWN_SECONDS:
+                        remaining = max(1, int((MANUAL_CHECK_COOLDOWN_SECONDS - elapsed + 59) // 60))
+                        return {"ok": False, "message": f"จำกัดการส่งลิงก์ด้วยตนเอง 1 ครั้งต่อ 15 นาที กรุณารออีกประมาณ {remaining} นาที"}
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            self.state["last_manual_submit_at"] = now.isoformat()
+            self.state["last_manual_url"] = safe_url
+            try:
+                session_timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+                connector = aiohttp.TCPConnector(limit=2, ttl_dns_cache=300, enable_cleanup_closed=True)
+                async with aiohttp.ClientSession(connector=connector, timeout=session_timeout) as session:
+                    if supplied_text:
+                        content = supplied_text
+                        notice_title = supplied_title or next(
+                            (line[:250] for line in content.splitlines() if len(line.strip()) >= 5),
+                            "ประกาศ The World Of Magic",
+                        )
+                        fetch_mode = "user_supplied_text_no_hive_request"
+                    else:
+                        body, _headers, final_url = await self._fetch_manual_page(session, safe_url)
+                        extracted_title, content = _extract_manual_notice_fields(body)
+                        notice_title = supplied_title or extracted_title
+                        safe_url = final_url
+                        fetch_mode = "direct_article_url"
+                        if not content or len(content.strip()) < 20:
+                            raise HiveNoticeParseError(
+                                "เปิด URL ประกาศได้ แต่หน้านี้ไม่ส่งข้อความเนื้อหาที่อ่านได้ (อาจโหลดด้วย JavaScript) "
+                                "กรุณาลองใหม่โดยกรอกข้อความที่คัดลอกจากประกาศในช่อง notice_text ด้วย"
+                            )
+                        if not notice_title:
+                            notice_title = "ประกาศ The World Of Magic"
+
+                    if not content or len(content.strip()) < 5:
+                        raise HiveNoticeParseError("ไม่มีข้อความประกาศให้นำไปแปลและส่ง Discord")
+
+                    notice_id_source = "manual|" + safe_url + "|" + notice_title + "|" + content
+                    notice_id = hashlib.sha256(notice_id_source.encode("utf-8", errors="replace")).hexdigest()[:24]
+                    if notice_id in set(self.state.get("known_ids") or []):
+                        return {"ok": True, "message": "ลิงก์และเนื้อหานี้เคยส่ง Discord แล้ว จึงไม่ส่งซ้ำ"}
+
+                    translated = ""
+                    translation_failed = False
+                    if self.state.get("translation_enabled"):
+                        try:
+                            translate_source = (notice_title + "\n\n" + content)[:MAX_NOTICE_TEXT_CHARS]
+                            translated = await self._translate_to_thai(session, translate_source)
+                        except Exception as translation_exc:
+                            translation_failed = True
+                            print(
+                                f"⚠️ HIVE MANUAL NOTICE translation failed | url={safe_url} | {translation_exc!r}",
+                                flush=True,
+                            )
+
+                    item = {
+                        "id": notice_id,
+                        "title": notice_title[:250],
+                        "date": _date_from_context(content),
+                        "category": _category_th(content),
+                        "url": safe_url,
+                        "context": content[:500],
+                    }
+                    embed = self._build_embed(item, content, translated)
+                    sent = await self._send_notice(channel, embed)
+                    if not sent:
+                        raise HiveNoticeMonitorError(
+                            "Discord REST guard ยังไม่อนุญาตหรือส่งข้อความไม่สำเร็จ; ยังไม่บันทึกว่าแจ้งประกาศนี้แล้ว"
+                        )
+
+                self.state["known_ids"] = list(dict.fromkeys((self.state.get("known_ids") or []) + [notice_id]))[-MAX_KNOWN_IDS:]
+                self.state["last_checked_at"] = datetime.now(HIVE_TZ).isoformat()
+                self.state["last_success_at"] = self.state["last_checked_at"]
+                self.state["last_error"] = None
+                self.state["last_result"] = "manual_notice_sent"
+                remote_saved = await self.persist()
+                message = f"ส่งประกาศจากลิงก์ที่กรอกไปยัง {getattr(channel, 'mention', 'ห้องที่ตั้งค่าไว้')} แล้ว"
+                if fetch_mode == "user_supplied_text_no_hive_request":
+                    message += " (ใช้ข้อความที่ผู้ดูแลวางให้ จึงไม่มี Request ไปยัง Hive)"
+                if translation_failed:
+                    message += " แต่แปลไม่สำเร็จ จึงส่งข้อความต้นฉบับแทน"
+                if not remote_saved:
+                    message += "; ⚠️ Firebase บันทึกสถานะไม่สำเร็จ อาจต้องระวังการส่งซ้ำหลัง Restart"
+                print(
+                    f"📰 HIVE MANUAL NOTICE SENT | source={fetch_mode} | guild={guild_id or '-'} | "
+                    f"channel={getattr(channel, 'id', '-')} | url={safe_url} | translated={bool(translated)} | "
+                    f"firebase_saved={remote_saved}",
+                    flush=True,
+                )
+                return {"ok": True, "message": message}
+            except HiveNoticeAccessChallenge as exc:
+                self.state["last_error"] = str(exc)[:500]
+                self.state["last_result"] = "manual_security_verification_required"
+                await self.persist()
+                return {"ok": False, "message": str(exc)}
+            except (HiveNoticeParseError, HiveNoticeMonitorError) as exc:
+                self.state["last_error"] = str(exc)[:500]
+                self.state["last_result"] = "manual_link_failed"
+                await self.persist()
+                return {"ok": False, "message": str(exc)}
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                self.state["last_error"] = f"Hive connection failed: {str(exc)[:300]}"
+                self.state["last_result"] = "manual_http_failed"
+                await self.persist()
+                return {"ok": False, "message": "เชื่อมต่อหน้าประกาศไม่สำเร็จ กรุณาลองใหม่พร้อมวางข้อความประกาศใน notice_text"}
+            except Exception as exc:
+                self.state["last_error"] = f"Manual notice failed: {str(exc)[:300]}"
+                self.state["last_result"] = "manual_unexpected_error"
+                await self.persist()
+                print(f"❌ HIVE MANUAL NOTICE failed safely | {exc!r}", flush=True)
+                return {"ok": False, "message": "ส่งประกาศจากลิงก์ไม่สำเร็จ กรุณาตรวจ Render Logs"}
+
+
     async def _translate_to_thai(self, session, source_text):
         source_text = _clean_text(source_text)[:MAX_NOTICE_TEXT_CHARS]
         if not source_text:
@@ -1071,5 +1408,6 @@ class HiveNoticeMonitor:
             f"• รอบถัดไป: **{next_run} น. (วันพุธ Asia/Bangkok)**\n"
             f"• ตรวจล่าสุด: {state.get('last_checked_at') or 'ยังไม่เคยตรวจ'}\n"
             f"• ผลล่าสุด: {state.get('last_result') or '-'}\n"
+            f"• ลิงก์ที่ผู้ดูแลส่งล่าสุด: {state.get('last_manual_url') or '-'}\n"
             f"• ข้อผิดพลาดล่าสุด: {state.get('last_error') or 'ไม่มี'}"
         )

@@ -84,7 +84,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V231_HIVE_NOTICE_PARSER_DIAGNOSTIC_FIX_2026-12-10 | BASE=V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06"
+NOTICE_BF_PATCH_VERSION = "V232_HIVE_MANUAL_NOTICE_LINK_2026-12-10 | BASE=V231_HIVE_NOTICE_PARSER_DIAGNOSTIC_FIX_2026-12-10"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -16183,10 +16183,13 @@ async def bossvoice_command(interaction: discord.Interaction, enabled: bool):
     )
 
 
-@bot.tree.command(name="hivenotice", description="ตั้งค่าตรวจประกาศ Hive TWOM และเปิด/ปิดการแปลกับแจ้งเตือน")
+@bot.tree.command(name="hivenotice", description="ตั้งค่าตรวจประกาศ Hive TWOM และส่งประกาศจากลิงก์ที่กรอกเอง")
 @app_commands.describe(
     action="เลือกการตั้งค่าระบบ Hive Notice Monitor",
-    channel="ห้อง Discord สำหรับรับประกาศ (ใช้กับ set_channel หรือระบุเพื่อเปลี่ยนห้อง)",
+    channel="ห้อง Discord สำหรับรับประกาศ (ใช้กับ set_channel หรือส่งลิงก์ครั้งนี้)",
+    notice_url="URL ประกาศรายเรื่องบน withhive.com (ไม่ใช่หน้ารวม)",
+    notice_title="หัวข้อประกาศ (ไม่บังคับ หากกรอก notice_text)",
+    notice_text="ข้อความที่คัดลอกจากประกาศ (ไม่บังคับ; หากกรอกจะไม่ส่ง Request ไป Hive)",
 )
 @app_commands.choices(action=[
     app_commands.Choice(name="แสดงสถานะ", value="status"),
@@ -16198,14 +16201,18 @@ async def bossvoice_command(interaction: discord.Interaction, enabled: bool):
     app_commands.Choice(name="ปิดการแจ้งเตือน Discord", value="notifications_off"),
     app_commands.Choice(name="ตั้งค่าห้องรับประกาศ", value="set_channel"),
     app_commands.Choice(name="ตรวจเว็บไซต์ทันที (ทดสอบ)", value="check_now"),
+    app_commands.Choice(name="ส่งประกาศจากลิงก์ที่กรอก", value="manual_link"),
 ])
 @has_allowed_role()
 async def hivenotice_command(
     interaction: discord.Interaction,
     action: app_commands.Choice[str],
     channel: discord.TextChannel = None,
+    notice_url: str = None,
+    notice_title: str = None,
+    notice_text: str = None,
 ):
-    """V231: manage Hive Notice independently from all legacy Boss/Voice settings."""
+    """V232: manage Hive Notice and accept an administrator-supplied article URL/text."""
     print(
         f"📰 HIVE COMMAND CALLBACK ENTERED | action={action.value} | "
         f"guild={getattr(interaction.guild, 'id', None)} | user={interaction.user.id} | "
@@ -16243,6 +16250,23 @@ async def hivenotice_command(
             result = await monitor.check_now()
             prefix = "✅" if result.get("ok") else "⚠️"
             result_message = f"{prefix} {result.get('message', 'ตรวจสอบเสร็จสิ้น')}"
+
+        elif action_value == "manual_link":
+            if not notice_url:
+                result_message = (
+                    "❌ กรุณากรอกช่อง notice_url เป็นลิงก์ประกาศรายเรื่องจาก withhive.com "
+                    "หากหน้ารายละเอียดโหลดด้วย JavaScript หรืออ่านไม่ได้ ให้คัดลอกเนื้อหามาใส่ notice_text ด้วย"
+                )
+            else:
+                result = await monitor.submit_manual_notice(
+                    url=notice_url,
+                    title=notice_title or "",
+                    source_text=notice_text or "",
+                    guild_id=int(interaction.guild.id),
+                    channel_override_id=int(channel.id) if channel is not None else None,
+                )
+                prefix = "✅" if result.get("ok") else "⚠️"
+                result_message = f"{prefix} {result.get('message', 'ดำเนินการลิงก์ประกาศเสร็จสิ้น')}"
 
         elif action_value == "set_channel":
             if selected_channel is None:
@@ -16298,7 +16322,7 @@ async def hivenotice_command(
         else:
             result_message = "❌ ไม่รู้จัก action ที่เลือก"
 
-        if not remote_saved and action_value != "status" and action_value != "check_now":
+        if not remote_saved and action_value not in {"status", "check_now", "manual_link"}:
             result_message += (
                 "\n⚠️ Firebase บันทึกไม่สำเร็จ: ค่านี้อยู่ใน Local SQLite ชั่วคราวเท่านั้น "
                 "ควรตรวจ Firebase ก่อน Restart/Deploy เพราะสถานะอาจไม่คงอยู่"
@@ -16342,11 +16366,11 @@ def validate_runtime_integrity():
         raise RuntimeError("V46 integrity check failed; missing functions: " + ", ".join(missing))
     direct = [cmd.name for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Command)]
     if len(direct) != 23:
-        raise RuntimeError(f"V231 integrity check failed; expected 23 direct slash commands, found {len(direct)}")
+        raise RuntimeError(f"V232 integrity check failed; expected 23 direct slash commands, found {len(direct)}")
     group = next((cmd for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Group) and cmd.name == "add"), None)
     if group is None or not any(sub.name == "boss" for sub in group.commands):
         raise RuntimeError("V79 integrity check failed; /add boss subcommand missing")
-    print("✅ V231 integrity check passed | 23 direct + /add boss = 24 command paths | Hive weekly monitor registered | Legacy Boss/Voice paths preserved", flush=True)
+    print("✅ V232 integrity check passed | 23 direct + /add boss = 24 command paths | manual Hive notice link input registered | Legacy Boss/Voice paths preserved", flush=True)
 
 
 async def run_bot_with_backoff(token: str):

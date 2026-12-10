@@ -1,4 +1,4 @@
-# V231_HIVE_NOTICE_PARSER_DIAGNOSTIC_FIX_2026-12-10 | BASE=V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06
+# V232_HIVE_MANUAL_NOTICE_LINK_2026-12-10 | BASE=V231_HIVE_NOTICE_PARSER_DIAGNOSTIC_FIX_2026-12-10
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V231_HIVE_NOTICE_PARSER_DIAGNOSTIC_FIX_2026-12-10"
+EXPECTED_BOT_PATCH_PREFIX = "V232_HIVE_MANUAL_NOTICE_LINK_2026-12-10"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V231 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V232 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
@@ -43,6 +43,50 @@ if SKYNET_RUNTIME_ROLE not in {"web", "bot"}:
 # /setvoice, /status, TTS, Voice, Dashboard and background tasks.
 
 COMMAND_SYNC_DELAY = float(os.environ.get("COMMAND_SYNC_DELAY", "1.0"))
+
+
+def _schema_value(item, key, default=None):
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _hive_manual_command_schema_status(local_commands, remote_commands, command_tree):
+    """Check option schema, not just command names, for the V232 Hive extension."""
+    local_cmd = next((x for x in local_commands if getattr(x, "name", None) == "hivenotice"), None)
+    remote_cmd = next((x for x in remote_commands if getattr(x, "name", None) == "hivenotice"), None)
+    if local_cmd is None or remote_cmd is None:
+        return False, "hivenotice command missing locally or remotely"
+    try:
+        local_payload = local_cmd.to_dict(command_tree)
+        local_options = list(local_payload.get("options") or [])
+        remote_options = list(_schema_value(remote_cmd, "options", []) or [])
+    except Exception as exc:
+        return False, f"unable to inspect hivenotice options: {type(exc).__name__}"
+
+    required_options = {"action", "channel", "notice_url", "notice_title", "notice_text"}
+    local_names = {str(_schema_value(option, "name", "")) for option in local_options}
+    remote_names = {str(_schema_value(option, "name", "")) for option in remote_options}
+    if not required_options.issubset(local_names):
+        return False, "local hivenotice schema is missing a required option"
+    missing = sorted(required_options - remote_names)
+    if missing:
+        return False, "remote hivenotice options missing: " + ", ".join(missing)
+
+    local_action = next((x for x in local_options if _schema_value(x, "name") == "action"), None)
+    remote_action = next((x for x in remote_options if _schema_value(x, "name") == "action"), None)
+    local_choices = {
+        str(_schema_value(choice, "value", ""))
+        for choice in (_schema_value(local_action, "choices", []) or [])
+    }
+    remote_choices = {
+        str(_schema_value(choice, "value", ""))
+        for choice in (_schema_value(remote_action, "choices", []) or [])
+    }
+    missing_choices = sorted(local_choices - remote_choices)
+    if missing_choices:
+        return False, "remote hivenotice action choices missing: " + ", ".join(missing_choices)
+    return True, "hivenotice options and action choices match"
 
 
 def log(message: str):
@@ -500,21 +544,28 @@ async def sync_commands_once():
                         if getattr(command, "name", None)
                     )
                     remote_name_set = set(remote_names)
+                    hive_schema_ok, hive_schema_reason = _hive_manual_command_schema_status(
+                        local_commands, remote_commands, bot_module.bot.tree
+                    )
+                    log(f"📰 Hive command option schema | current={hive_schema_ok} | detail={hive_schema_reason}")
                     log(
                         f"🔎 Guild command verification: {guild.name} ({guild.id}) -> "
                         f"remote={len(remote_names)} local={len(local_name_set)}"
                     )
 
-                    if remote_name_set == local_name_set and len(remote_names) == len(command_names):
+                    if remote_name_set == local_name_set and len(remote_names) == len(command_names) and hive_schema_ok:
                         log(
                             f"✅ Guild command set already current | {guild.name} ({guild.id}) -> "
                             f"{len(remote_names)} commands | sync skipped"
                         )
                     else:
-                        log(
-                            f"🔄 Guild command set differs | {guild.name} ({guild.id}) | "
-                            f"remote={', '.join(remote_names)} | local={', '.join(command_names)}"
-                        )
+                        if remote_name_set == local_name_set and len(remote_names) == len(command_names):
+                            log(f"🔄 Guild command option schema differs | {guild.name} ({guild.id}) | {hive_schema_reason}")
+                        else:
+                            log(
+                                f"🔄 Guild command set differs | {guild.name} ({guild.id}) | "
+                                f"remote={', '.join(remote_names)} | local={', '.join(command_names)}"
+                            )
                         bot_module.bot.tree.clear_commands(guild=guild)
                         bot_module.bot.tree.copy_global_to(guild=guild)
                         command_sync_performed = True
