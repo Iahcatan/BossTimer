@@ -1,4 +1,4 @@
-# V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06 | BASE=V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06
+# V230_HIVE_TWOM_WEEKLY_MONITOR_2026-12-10 | BASE=V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06"
+EXPECTED_BOT_PATCH_PREFIX = "V230_HIVE_TWOM_WEEKLY_MONITOR_2026-12-10"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V229 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V230 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
@@ -546,7 +546,7 @@ async def sync_commands_once():
 
         if successful == len(guilds):
             # V138: verification can legitimately finish with zero HTTP writes when the
-            # remote Guild command set already matches the local 22-direct-command tree plus /add boss. V137
+            # remote Guild command set already matches the local 23-direct-command tree plus /add boss. V137
             # only released the background startup hold from tree.sync(), so the no-sync
             # path stayed permanently blocked and logged startup-command-sync-hold forever.
             # Release the hold here after successful verification. Existing probation remains

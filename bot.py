@@ -21,6 +21,7 @@ import gzip
 from collections import deque
 from typing import Optional
 import aiohttp
+from hive_notice_monitor import HiveNoticeMonitor
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urlsplit
@@ -83,7 +84,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06 | BASE=V228_WEEKLYGUILD_CLOSE_AND_INOTIAWAR_1MIN_VOICE_ALERTS_2026-12-06"
+NOTICE_BF_PATCH_VERSION = "V230_HIVE_TWOM_WEEKLY_MONITOR_2026-12-10 | BASE=V229_VOICE_TARGET_FALLBACK_AND_INOTIAWAR_DIAGNOSTIC_FIX_2026-12-06"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -9615,6 +9616,17 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+# V230: isolated weekly Hive notice monitor. It uses one dedicated Firebase path,
+# no Firebase listener, no second Discord client/Gateway, and no Voice/TTS calls.
+hive_notice_monitor = HiveNoticeMonitor(
+    bot=bot,
+    firebase_db=db,
+    local_get=get_db_value,
+    local_set=set_db_value,
+    local_save=save_json_local,
+    discord_call=guarded_discord_call,
+)
+
 
 async def _server_owner_only_command_interaction_check(interaction: discord.Interaction) -> bool:
     """V188: exact runtime Server Owner-only gate for every application command.
@@ -9895,6 +9907,11 @@ async def on_ready():
     # 429 record before the async clear finished and re-installed stale restriction
     # state in memory.
     await load_bot_settings()
+    try:
+        await hive_notice_monitor.load()
+        hive_notice_monitor.start()
+    except Exception as hive_start_exc:
+        print(f"⚠️ HIVE MONITOR startup failed safely; existing bot startup continues | {hive_start_exc!r}", flush=True)
     print(f"🔐 Startup TTS settings: TH={tts_th_enabled} EN={tts_en_enabled} KO={tts_ko_enabled}")
     print(f"🔔 Startup notification settings: BF={bf_notify_enabled} LIB={lib_notify_enabled} PPL={ppl_notify_enabled}")
     print(f"📨 Per-user Discord DM notifications: opt-in | interval={DISCORD_USER_DM_MIN_INTERVAL:.1f}s | queue={PENDING_DISCORD_USER_DM_MAX}", flush=True)
@@ -16166,6 +16183,132 @@ async def bossvoice_command(interaction: discord.Interaction, enabled: bool):
     )
 
 
+@bot.tree.command(name="hivenotice", description="ตั้งค่าตรวจประกาศ Hive TWOM และเปิด/ปิดการแปลกับแจ้งเตือน")
+@app_commands.describe(
+    action="เลือกการตั้งค่าระบบ Hive Notice Monitor",
+    channel="ห้อง Discord สำหรับรับประกาศ (ใช้กับ set_channel หรือระบุเพื่อเปลี่ยนห้อง)",
+)
+@app_commands.choices(action=[
+    app_commands.Choice(name="แสดงสถานะ", value="status"),
+    app_commands.Choice(name="เปิดตรวจเว็บไซต์ตามกำหนด", value="enable"),
+    app_commands.Choice(name="ปิดการตรวจเว็บไซต์", value="disable"),
+    app_commands.Choice(name="เปิดการแปลภาษาไทย", value="translation_on"),
+    app_commands.Choice(name="ปิดการแปลภาษาไทย", value="translation_off"),
+    app_commands.Choice(name="เปิดการแจ้งเตือน Discord", value="notifications_on"),
+    app_commands.Choice(name="ปิดการแจ้งเตือน Discord", value="notifications_off"),
+    app_commands.Choice(name="ตั้งค่าห้องรับประกาศ", value="set_channel"),
+    app_commands.Choice(name="ตรวจเว็บไซต์ทันที (ทดสอบ)", value="check_now"),
+])
+@has_allowed_role()
+async def hivenotice_command(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+    channel: discord.TextChannel = None,
+):
+    """V230: manage Hive Notice independently from all legacy Boss/Voice settings."""
+    if not interaction.guild:
+        await _safe_interaction_send_message(
+            interaction,
+            "❌ คำสั่งนี้ใช้ได้เฉพาะภายใน Discord Server เท่านั้น",
+            ephemeral=True,
+        )
+        return
+
+    if not await _safe_interaction_ack(interaction, ephemeral=True):
+        return
+
+    action_value = action.value
+    current_text_channel = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
+    selected_channel = channel or current_text_channel
+    monitor = hive_notice_monitor
+    remote_saved = True
+    result_message = ""
+
+    try:
+        if action_value == "status":
+            result_message = monitor.status_text()
+
+        elif action_value == "check_now":
+            result = await monitor.check_now()
+            prefix = "✅" if result.get("ok") else "⚠️"
+            result_message = f"{prefix} {result.get('message', 'ตรวจสอบเสร็จสิ้น')}"
+
+        elif action_value == "set_channel":
+            if selected_channel is None:
+                result_message = "❌ กรุณาเลือกห้อง Text Channel ในช่อง channel หรือเรียกคำสั่งจากห้อง Text ที่ต้องการ"
+            else:
+                monitor.state["channel_id"] = int(selected_channel.id)
+                monitor.state["guild_id"] = int(interaction.guild.id)
+                remote_saved = await monitor.persist()
+                monitor.wake()
+                result_message = f"✅ ตั้งห้องรับประกาศ Hive เป็น {selected_channel.mention} แล้ว"
+
+        elif action_value == "enable":
+            if selected_channel is not None:
+                monitor.state["channel_id"] = int(selected_channel.id)
+                monitor.state["guild_id"] = int(interaction.guild.id)
+            if monitor.state.get("notifications_enabled") and not monitor.state.get("channel_id"):
+                result_message = "❌ ยังไม่ได้ตั้งห้องรับประกาศ กรุณาระบุ channel หรือใช้ action=set_channel ก่อนเปิดระบบ"
+            else:
+                monitor.state["enabled"] = True
+                remote_saved = await monitor.persist()
+                monitor.wake()
+                result_message = "✅ เปิด Website Monitor แล้ว: ตรวจทุกวันพุธ เวลา 14:00 น. (Asia/Bangkok)"
+
+        elif action_value == "disable":
+            monitor.state["enabled"] = False
+            remote_saved = await monitor.persist()
+            monitor.wake()
+            result_message = "✅ ปิดการตรวจเว็บไซต์ Hive แล้ว (ไม่กระทบ Boss Timer หรือระบบอื่น)"
+
+        elif action_value in {"translation_on", "translation_off"}:
+            enabled_value = action_value == "translation_on"
+            monitor.state["translation_enabled"] = enabled_value
+            remote_saved = await monitor.persist()
+            monitor.wake()
+            result_message = "✅ เปิดการแปลภาษาไทยแล้ว" if enabled_value else "✅ ปิดการแปลภาษาไทยแล้ว (จะส่งข้อความต้นฉบับแทน)"
+
+        elif action_value in {"notifications_on", "notifications_off"}:
+            enabled_value = action_value == "notifications_on"
+            if enabled_value and selected_channel is not None:
+                monitor.state["channel_id"] = int(selected_channel.id)
+                monitor.state["guild_id"] = int(interaction.guild.id)
+            if enabled_value and not monitor.state.get("channel_id"):
+                result_message = "❌ ยังไม่ได้ตั้งห้องรับประกาศ กรุณาระบุ channel หรือใช้ action=set_channel ก่อน"
+            else:
+                monitor.state["notifications_enabled"] = enabled_value
+                remote_saved = await monitor.persist()
+                monitor.wake()
+                result_message = (
+                    "✅ เปิดการแจ้งเตือน Discord แล้ว"
+                    if enabled_value
+                    else "✅ ปิดการแจ้งเตือน Discord แล้ว (ระบบยังตรวจเว็บและบันทึกประกาศใหม่โดยไม่ส่งข้อความ)"
+                )
+        else:
+            result_message = "❌ ไม่รู้จัก action ที่เลือก"
+
+        if not remote_saved and action_value != "status" and action_value != "check_now":
+            result_message += (
+                "\n⚠️ Firebase บันทึกไม่สำเร็จ: ค่านี้อยู่ใน Local SQLite ชั่วคราวเท่านั้น "
+                "ควรตรวจ Firebase ก่อน Restart/Deploy เพราะสถานะอาจไม่คงอยู่"
+            )
+
+        await guarded_interaction_followup_send(
+            interaction,
+            "interaction-followup",
+            content=result_message,
+            ephemeral=True,
+        )
+    except Exception as exc:
+        print(f"❌ /hivenotice failed safely | guild={interaction.guild.id} | user={interaction.user.id} | {exc!r}", flush=True)
+        await guarded_interaction_followup_send(
+            interaction,
+            "interaction-followup",
+            content="❌ ดำเนินการ Hive Monitor ไม่สำเร็จ กรุณาตรวจ Render Logs แล้วลองใหม่",
+            ephemeral=True,
+        )
+
+
 def validate_runtime_integrity():
     """Fail fast before Gateway startup if critical functions/commands were accidentally dropped."""
     required_funcs = [
@@ -16181,12 +16324,12 @@ def validate_runtime_integrity():
     if missing:
         raise RuntimeError("V46 integrity check failed; missing functions: " + ", ".join(missing))
     direct = [cmd.name for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Command)]
-    if len(direct) != 22:
-        raise RuntimeError(f"V228 integrity check failed; expected 22 direct slash commands, found {len(direct)}")
+    if len(direct) != 23:
+        raise RuntimeError(f"V230 integrity check failed; expected 23 direct slash commands, found {len(direct)}")
     group = next((cmd for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Group) and cmd.name == "add"), None)
     if group is None or not any(sub.name == "boss" for sub in group.commands):
         raise RuntimeError("V79 integrity check failed; /add boss subcommand missing")
-    print("✅ V228 integrity check passed | 22 direct + /add boss = 23 command paths | Weekly Guild disable closes active panels | Inotia War one-minute Voice alerts registered", flush=True)
+    print("✅ V230 integrity check passed | 23 direct + /add boss = 24 command paths | Hive weekly monitor registered | Legacy Boss/Voice paths preserved", flush=True)
 
 
 async def run_bot_with_backoff(token: str):
@@ -16461,6 +16604,7 @@ REQUIRED_PATCH_FUNCTIONS = (
     "check_auto_disconnect",
     "check_weekly_event_notifications",
     "inotiawar_command",
+    "hivenotice_command",
 )
 
 EXPECTED_SLASH_COMMANDS = {
@@ -16487,6 +16631,7 @@ EXPECTED_SLASH_COMMANDS = {
     "vip",
     "inotiawar",
     "weeklyguild",
+    "hivenotice",
 }
 
 
@@ -16565,11 +16710,11 @@ def _run_v47_command_integrity_check():
     if missing:
         print(f"❌ V50 integrity failure | missing symbols: {missing}", flush=True)
         raise RuntimeError(f"V50 integrity failure: {missing}")
-    if len(direct_names) != 22:
-        print(f"⚠️ V183 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
+    if len(direct_names) != 23:
+        print(f"⚠️ V230 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
     else:
         print(
-            f"✅ V225 command integrity check passed | 22 direct + /add boss = 23 command paths | "
+            f"✅ V230 command integrity check passed | 23 direct + /add boss = 24 command paths | "
             f"direct={', '.join(direct_names)}",
             flush=True,
         )
