@@ -1,4 +1,4 @@
-# V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14 | BASE=V237_INOTIAWAR_REWARD_CALCULATOR_2026-12-14
+# V239_INOTIAWAR_REWARD_DISPLAY_AND_PERSISTENCE_FIX_2026-12-14 | BASE=V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14"
+EXPECTED_BOT_PATCH_PREFIX = "V239_INOTIAWAR_REWARD_DISPLAY_AND_PERSISTENCE_FIX_2026-12-14"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py, start.py and inotiawar_rewards.py from the same V238 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py, start.py and inotiawar_rewards.py from the same V239 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
@@ -501,9 +501,10 @@ async def sync_commands_once():
                         if getattr(command, "name", None)
                     )
                     remote_name_set = set(remote_names)
-                    # V238 changes /iwreward from a 9-subcommand group to one direct
-                    # control-panel command. Qualified command names alone cannot detect
-                    # that schema change, because both old and new schemas are named
+                    # V238 changed /iwreward from a 9-subcommand group to one direct
+                    # control-panel command. V239 keeps the same schema; this check remains
+                    # so installations upgrading directly from V237 still migrate once.
+                    # Qualified command names alone cannot detect that schema change, because both are named
                     # simply "iwreward" at the top level. Inspect the remote option tree
                     # and force exactly one Guild sync when legacy subcommands remain.
                     local_iwreward = next((cmd for cmd in local_commands if cmd.name == "iwreward"), None)
@@ -549,7 +550,7 @@ async def sync_commands_once():
                             f"🔄 Guild command set differs | {guild.name} ({guild.id}) | "
                             f"remote={', '.join(remote_names)} | local={', '.join(command_names)}"
                         )
-                        # First V238 startup reconciles the /iwreward schema (and any
+                        # The first compatible startup reconciles the /iwreward schema (and any
                         # stale command names). Exact names + schema are checked later,
                         # so subsequent restarts skip unnecessary bulk syncs.
                         bot_module.bot.tree.clear_commands(guild=guild)
@@ -607,27 +608,42 @@ bot_module.sync_commands_once = sync_commands_once
 
 @bot_module.bot.listen("on_interaction")
 async def interaction_diagnostic(interaction):
-    """Diagnostic only: NEVER acknowledge/defer the interaction here."""
+    """Diagnostic only: NEVER acknowledge/defer or send requests from this listener."""
     try:
-        if interaction.type != discord.InteractionType.application_command:
-            return
-        command_name = None
-        try:
-            if interaction.command is not None:
-                command_name = interaction.command.qualified_name
-        except Exception:
-            pass
-        if not command_name:
+        interaction_type = getattr(getattr(interaction, "type", None), "name", str(getattr(interaction, "type", "unknown")))
+        data = getattr(interaction, "data", {}) or {}
+        guild_id = getattr(getattr(interaction, "guild", None), "id", None)
+        channel_id = getattr(interaction, "channel_id", None)
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+
+        if interaction_type == "application_command":
+            command_name = None
             try:
-                command_name = interaction.data.get("name")
+                if interaction.command is not None:
+                    command_name = interaction.command.qualified_name
             except Exception:
-                command_name = "unknown"
-        log(
-            "📥 INTERACTION RECEIVED | "
-            f"command={command_name!r} user={interaction.user} "
-            f"guild={getattr(interaction.guild, 'id', None)} "
-            f"channel={getattr(interaction, 'channel_id', None)}"
-        )
+                pass
+            if not command_name:
+                command_name = data.get("name", "unknown")
+            log(
+                "📥 INTERACTION RECEIVED | "
+                f"type=application_command command={command_name!r} user_id={user_id} "
+                f"guild={guild_id} channel={channel_id}"
+            )
+        elif interaction_type == "component":
+            custom_id = str(data.get("custom_id", "unknown"))[:80]
+            component_type = data.get("component_type", "unknown")
+            log(
+                "📥 COMPONENT INTERACTION RECEIVED | "
+                f"custom_id={custom_id!r} component_type={component_type} user_id={user_id} "
+                f"guild={guild_id} channel={channel_id}"
+            )
+        elif interaction_type == "modal_submit":
+            custom_id = str(data.get("custom_id", "unknown"))[:80]
+            log(
+                "📥 MODAL SUBMIT RECEIVED | "
+                f"custom_id={custom_id!r} user_id={user_id} guild={guild_id} channel={channel_id}"
+            )
     except Exception as exc:
         log(f"⚠️ interaction diagnostic failed: {exc!r}")
 

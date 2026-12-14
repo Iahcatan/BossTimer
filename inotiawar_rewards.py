@@ -1,4 +1,4 @@
-"""Low-traffic Inotia War reward control panel for SKYNET V238.
+"""Low-traffic Inotia War reward control panel for SKYNET V239.
 
 Design goals:
 - One slash command: /iwreward.
@@ -17,7 +17,9 @@ import asyncio
 import csv
 import hashlib
 import io
+import json
 import re
+import time
 import unicodedata
 from datetime import date, datetime, timezone
 from typing import Any, Callable
@@ -198,9 +200,10 @@ def calculate_reward(season: dict[str, Any]) -> dict[str, Any]:
     if prize_total > MAX_REWARD_GOLD:
         raise ValueError(f"เงินรางวัลสูงสุดที่รองรับคือ {MAX_REWARD_GOLD:,} Gold")
 
+    # Dates are descriptive metadata, not part of the participation-weight formula.
+    # Allow Preview/Summary before all dates are entered; final Publish still requires
+    # all four dates so the public report is complete.
     missing_dates = _round_date_gaps(season)
-    if missing_dates:
-        raise ValueError("กรุณากำหนดวันที่ให้ครบทั้ง 4 รอบก่อนคำนวณ (รอบที่ยังขาด: " + ", ".join(map(str, missing_dates)) + ")")
 
     aggregated: dict[str, dict[str, Any]] = {}
     round_summary: dict[str, dict[str, Any]] = {}
@@ -264,6 +267,7 @@ def calculate_reward(season: dict[str, Any]) -> dict[str, Any]:
         "payout_total_gold": payout_total,
         "allocations": allocations,
         "round_summary": round_summary,
+        "missing_dates": missing_dates,
         "method": "participation_count_weighted_largest_remainder",
     }
 
@@ -287,26 +291,116 @@ def _round_summary_text(season: dict[str, Any], round_number: int, discord_modul
     return "\n".join(lines)[:MAX_PANEL_TEXT]
 
 
-def _season_overview_text(season: dict[str, Any]) -> str:
+def _paginate_lines(lines: list[str], *, max_chars: int = 1_650) -> list[str]:
+    """Split report lines into Discord-safe pages without discarding any member rows."""
+    pages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for raw_line in lines:
+        line = str(raw_line)
+        # Keep a very long single line safe as well, although normal names are capped.
+        if len(line) > max_chars:
+            line = line[:max_chars - 1] + "…"
+        extra = len(line) + (1 if current else 0)
+        if current and current_len + extra > max_chars:
+            pages.append("\n".join(current))
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += extra
+    if current:
+        pages.append("\n".join(current))
+    return pages or ["ไม่มีข้อมูลสำหรับแสดงผล"]
+
+
+def _round_summary_pages(season: dict[str, Any], round_number: int, discord_module) -> list[str]:
     season = normalize_season(season)
-    lines = [f"📊 **สรุปการเข้าร่วม — Season {season.get('season_name', '')}**"]
+    data = season["rounds"][str(round_number)]
+    participants = data["participants"]
+    names = sorted(participants.values(), key=str.casefold)
+    lines = [
+        f"📋 **Season {season.get('season_name', '')} — สรุปการเข้าร่วมรอบ {round_number}**",
+        f"วันที่: **{_format_date(data.get('date'))}** | ผู้เข้าร่วม: **{len(names)} คน**",
+        "ชื่อที่แสดงทั้งหมดมาจากข้อมูลที่บันทึกไว้ใน Firebase หรือรายการที่แก้ไขในหน้าควบคุมนี้",
+        "",
+    ]
+    if names:
+        lines.extend(f"• {_safe_display_name(discord_module, name)}" for name in names)
+    else:
+        lines.append("ยังไม่มีรายชื่อสมาชิกในรอบนี้")
+    return _paginate_lines(lines)
+
+
+def _season_overview_pages(season: dict[str, Any], discord_module) -> list[str]:
+    """Season summary with explicit per-person Gold amounts when a prize pool exists."""
+    season = normalize_season(season)
     all_keys: set[str] = set()
     total_units = 0
+    lines = [f"📊 **สรุปการเข้าร่วม — Season {season.get('season_name', '')}**"]
     for number in ROUND_NUMBERS:
         item = season["rounds"][str(number)]
         count = len(item["participants"])
         all_keys.update(item["participants"].keys())
         total_units += count
-        lines.append(f"• รอบ {number}: {_format_date(item.get('date'))} | {count} คน")
-    lines.extend([f"", f"สมาชิกไม่ซ้ำทั้ง Season: **{len(all_keys)} คน**", f"จำนวนการเข้าร่วมรวม: **{total_units} ครั้ง**"])
-    if int(season.get("reward_total_gold", 0) or 0) > 0:
-        lines.append(f"เงินรางวัลรวมที่กำหนด: **{int(season['reward_total_gold']):,} Gold**")
-    else:
-        lines.append("เงินรางวัลรวม: ยังไม่ได้กรอก (กรอกหลังบันทึกครบ 4 รอบ)")
-    return "\n".join(lines)[:MAX_PANEL_TEXT]
+        lines.append(f"• รอบ {number}: {_format_date(item.get('date'))} | **{count} คน**")
+    lines.extend([
+        "",
+        f"สมาชิกไม่ซ้ำทั้ง Season: **{len(all_keys)} คน**",
+        f"จำนวนการเข้าร่วมรวม: **{total_units} ครั้ง**",
+    ])
+
+    prize_total = int(season.get("reward_total_gold", 0) or 0)
+    if prize_total <= 0:
+        lines.extend([
+            "เงินรางวัลรวม: **ยังไม่ได้กรอก**",
+            "บันทึกรายชื่อได้ตามปกติ แล้วกรอกเงินรางวัลรวมภายหลังเพื่อดูยอด Gold ต่อคน",
+        ])
+        return _paginate_lines(lines)
+
+    lines.append(f"เงินรางวัลรวม: **{prize_total:,} Gold**")
+    if total_units <= 0:
+        lines.extend(["", "⚠️ ยังไม่มีสมาชิกในทั้ง 4 รอบ จึงยังคำนวณเงินต่อคนไม่ได้"])
+        return _paginate_lines(lines)
+
+    calculation = calculate_reward(season)
+    if calculation["missing_dates"]:
+        gaps = ", ".join(str(number) for number in calculation["missing_dates"])
+        lines.extend(["", f"⚠️ ยังไม่ได้กำหนดวันที่รอบ: {gaps} — คำนวณส่วนแบ่งจากรายชื่อได้แล้ว"])
+    lines.extend([
+        "",
+        "**💰 เงินรางวัลที่สมาชิกแต่ละคนได้รับ**",
+        "คำนวณจากจำนวนรอบที่เข้าร่วม / จำนวนการเข้าร่วมรวมทั้งหมด",
+    ])
+    for item in calculation["allocations"]:
+        lines.append(
+            f"• {_safe_display_name(discord_module, item['display_name'])} — "
+            f"{item['attendance_count']}/4 รอบ — {item['share_percent']:.2f}% — "
+            f"**{item['gold']:,} Gold**"
+        )
+    lines.extend([
+        "",
+        f"✅ ยอดตรวจสอบ: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
+    ])
+    return _paginate_lines(lines)
 
 
-def _preview_text(season: dict[str, Any], calculation: dict[str, Any], discord_module) -> str:
+def _season_overview_text(season: dict[str, Any], discord_module=None) -> str:
+    """Backward-compatible first-page renderer used by older internal callers."""
+    if discord_module is None:
+        class _DiscordFallback:
+            class utils:
+                @staticmethod
+                def escape_markdown(value):
+                    return str(value)
+                @staticmethod
+                def escape_mentions(value):
+                    return str(value)
+        discord_module = _DiscordFallback
+    return _season_overview_pages(season, discord_module)[0]
+
+
+def _preview_pages(season: dict[str, Any], calculation: dict[str, Any], discord_module) -> list[str]:
     lines = [
         f"🧮 **Preview เงินรางวัล — Season {season.get('season_name', '')}**",
         f"เงินรางวัลรวม: **{calculation['reward_total_gold']:,} Gold**",
@@ -314,15 +408,24 @@ def _preview_text(season: dict[str, Any], calculation: dict[str, Any], discord_m
         "",
         "**ส่วนแบ่งสมาชิก**",
     ]
-    for row in calculation["allocations"][:22]:
+    if calculation.get("missing_dates"):
+        missing = ", ".join(map(str, calculation["missing_dates"]))
+        lines.extend([f"⚠️ ยังไม่ได้กำหนดวันที่รอบ {missing} (Preview คำนวณได้ แต่ก่อนเผยแพร่ต้องกำหนดให้ครบ)", ""])
+    for row in calculation["allocations"]:
         lines.append(
             f"• {_safe_display_name(discord_module, row['display_name'])} — "
             f"{row['attendance_count']}/4 รอบ — {row['share_percent']:.2f}% — **{row['gold']:,} Gold**"
         )
-    if len(calculation["allocations"]) > 22:
-        lines.append(f"… อีก {len(calculation['allocations']) - 22} คนอยู่ในไฟล์รายงานฉบับเต็ม")
-    lines.extend(["", f"✅ ยอดตรวจสอบ: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**"])
-    return "\n".join(lines)[:MAX_PANEL_TEXT]
+    lines.extend([
+        "",
+        f"✅ ยอดตรวจสอบ: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
+    ])
+    return _paginate_lines(lines)
+
+
+def _preview_text(season: dict[str, Any], calculation: dict[str, Any], discord_module) -> str:
+    """Backward-compatible first page renderer."""
+    return _preview_pages(season, calculation, discord_module)[0]
 
 
 def _csv_text(value: Any) -> str:
@@ -378,14 +481,77 @@ def register_inotiawar_reward_commands(
     def _season_ref(guild_id: int, key: str):
         return _guild_base(guild_id).child("seasons").child(str(key))
 
+    def _firebase_path(reference) -> str:
+        try:
+            value = getattr(reference, "path", "unknown")
+            if callable(value):
+                value = value()
+            return str(value or "unknown")[:180]
+        except Exception:
+            return "unknown"
+
+    def _payload_size(value) -> int:
+        try:
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+        except Exception:
+            return len(repr(value).encode("utf-8", errors="replace"))
+
+    async def _db_operation(operation: str, reference, callback, payload=None):
+        path = _firebase_path(reference)
+        started = time.perf_counter()
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(callback), timeout=12)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            if operation == "READ":
+                payload_bytes = _payload_size(result) if result is not None else 0
+                print(
+                    f"📥 IWREWARD FIREBASE {operation} OK | path={path} | payload_bytes~={payload_bytes} | elapsed_ms={elapsed_ms:.1f}",
+                    flush=True,
+                )
+            else:
+                payload_bytes = _payload_size(payload) if payload is not None else 0
+                print(
+                    f"📤 IWREWARD FIREBASE {operation} OK | path={path} | write_payload_bytes~={payload_bytes} | elapsed_ms={elapsed_ms:.1f}",
+                    flush=True,
+                )
+            return result
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            print(
+                f"❌ IWREWARD FIREBASE {operation} FAILED | path={path} | elapsed_ms={elapsed_ms:.1f} | error={type(exc).__name__}: {str(exc)[:220]}",
+                flush=True,
+            )
+            raise
+
     async def _db_get(reference):
-        return await asyncio.wait_for(asyncio.to_thread(reference.get), timeout=12)
+        return await _db_operation("READ", reference, reference.get)
 
     async def _db_set(reference, value):
-        return await asyncio.wait_for(asyncio.to_thread(reference.set, value), timeout=12)
+        return await _db_operation("SET", reference, lambda: reference.set(value), payload=value)
 
     async def _db_update(reference, value):
-        return await asyncio.wait_for(asyncio.to_thread(reference.update, value), timeout=12)
+        return await _db_operation("UPDATE", reference, lambda: reference.update(value), payload=value)
+
+    def _log_ui(action: str, interaction, **details):
+        guild_id = getattr(getattr(interaction, "guild", None), "id", "-")
+        user_id = getattr(getattr(interaction, "user", None), "id", "-")
+        interaction_id = getattr(interaction, "id", "-")
+        extra = " ".join(f"{key}={value}" for key, value in details.items())
+        print(
+            f"🎛️ IWREWARD ACTION | action={action} | guild={guild_id} | user={user_id} | interaction={interaction_id}"
+            + (f" | {extra}" if extra else ""),
+            flush=True,
+        )
+
+    async def _followup_with_view(interaction, content: str, view):
+        return await guarded_followup(
+            interaction,
+            "inotiawar-reward:panel-followup-view",
+            content[:MAX_PANEL_TEXT],
+            ephemeral=True,
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def _admin_allowed(interaction) -> bool:
         guild = getattr(interaction, "guild", None)
@@ -400,8 +566,14 @@ def register_inotiawar_reward_commands(
         return False
 
     async def _ack(interaction) -> bool:
+        _log_ui("ack", interaction, interaction_type=getattr(interaction, "type", "unknown"))
         try:
-            return bool(await safe_ack(interaction, ephemeral=True))
+            accepted = bool(await safe_ack(interaction, ephemeral=True))
+            print(
+                f"🎛️ IWREWARD ACK RESULT | interaction={getattr(interaction, 'id', '-')} | accepted={accepted}",
+                flush=True,
+            )
+            return accepted
         except Exception as exc:
             print(f"⚠️ Inotia reward interaction acknowledgement failed safely: {exc!r}", flush=True)
             return False
@@ -469,6 +641,8 @@ def register_inotiawar_reward_commands(
             super().__init__(timeout=timeout)
 
         async def interaction_check(self, interaction) -> bool:
+            data = getattr(interaction, "data", {}) or {}
+            _log_ui("component", interaction, custom_id=str(data.get("custom_id", "unknown"))[:80])
             return await _admin_allowed(interaction)
 
     class SeasonSelect(discord.ui.Select):
@@ -502,6 +676,13 @@ def register_inotiawar_reward_commands(
                     await _edit(interaction, "❌ ไม่พบ Season นี้ใน Firebase กรุณากดโหลดรายการใหม่", self.home_view)
                     return
                 session = RewardSession(interaction.guild.id, key, raw, self.home_view)
+                round_counts = {number: len(session.round_data(number)["participants"]) for number in ROUND_NUMBERS}
+                _log_ui("season_loaded", interaction, season_key=key, round_counts=round_counts)
+                print(
+                    f"✅ IWREWARD SEASON DATA LOADED | season_key={key} | "
+                    f"round_counts={round_counts} | total_names={len({k for n in ROUND_NUMBERS for k in session.round_data(n)['participants']})}",
+                    flush=True,
+                )
                 view = SeasonPanelView(session)
                 await _edit(interaction, view.render(), view)
             except Exception as exc:
@@ -650,7 +831,13 @@ def register_inotiawar_reward_commands(
                 value = _validate_date(self.date_input.value)
                 await _db_set(self.session.reference.child("rounds").child(str(self.round_number)).child("date"), value)
                 self.session.round_data(self.round_number)["date"] = value
-                await _followup(interaction, f"✅ บันทึกวันที่รอบ {self.round_number} เป็น **{_format_date(value)}** แล้ว (Firebase 1 Write)")
+                _log_ui("date_saved", interaction, round=self.round_number)
+                updated_view = RoundPanelView(self.session, self.round_number)
+                await _followup_with_view(
+                    interaction,
+                    f"✅ บันทึกวันที่รอบ {self.round_number} เป็น **{_format_date(value)}** แล้ว\n{updated_view.render()}",
+                    updated_view,
+                )
             except Exception as exc:
                 await _followup(interaction, f"❌ บันทึกวันที่ไม่สำเร็จ: {str(exc)[:450]}")
 
@@ -724,9 +911,21 @@ def register_inotiawar_reward_commands(
                     message = f"✅ เพิ่มสมาชิกในรอบ {self.round_number} จำนวน **{changed} คน**" + (f" | มีชื่ออยู่แล้ว {skipped} คน (ไม่เพิ่มซ้ำ)" if skipped else "")
                 if changed == 0:
                     message = "ℹ️ ไม่มีข้อมูลเปลี่ยนแปลง จึงไม่เขียน Firebase\n" + message
-                else:
-                    message += "\nกดปุ่ม **รีเฟรชหน้ารอบ** เพื่อดูรายชื่อ/จำนวนล่าสุด (ไม่อ่าน Firebase เพิ่ม)"
-                await _followup(interaction, message)
+                _log_ui(
+                    "participants_saved" if changed else "participants_unchanged",
+                    interaction,
+                    round=self.round_number,
+                    requested=len(names),
+                    changed=changed,
+                    skipped=skipped,
+                    remove=self.remove,
+                )
+                updated_view = RoundPanelView(self.session, self.round_number)
+                await _followup_with_view(
+                    interaction,
+                    message + "\n\n" + updated_view.render(),
+                    updated_view,
+                )
             except Exception as exc:
                 print(f"❌ Inotia reward participant update failed: {exc!r}", flush=True)
                 await _followup(interaction, f"❌ แก้ไขรายชื่อไม่สำเร็จ: {str(exc)[:550]}")
@@ -742,7 +941,7 @@ def register_inotiawar_reward_commands(
                 ("นำชื่อออก", discord.ButtonStyle.danger, self.remove_names, 0),
                 ("ดูรายชื่อ", discord.ButtonStyle.secondary, self.show_names, 0),
                 ("กลับ Season", discord.ButtonStyle.secondary, self.back, 1),
-                ("รีเฟรชหน้ารอบ", discord.ButtonStyle.secondary, self.refresh, 1),
+                ("ตรวจข้อมูลรอบจาก Firebase", discord.ButtonStyle.secondary, self.refresh, 1),
             ]
             for label, style, callback, row in controls:
                 button = discord.ui.Button(label=label, style=style, row=row)
@@ -780,7 +979,8 @@ def register_inotiawar_reward_commands(
         async def show_names(self, interaction):
             if not await _ack(interaction):
                 return
-            await _edit(interaction, _round_summary_text(self.session.data, self.round_number, discord), RoundNamesView(self.session, self.round_number))
+            view = RoundNamesView(self.session, self.round_number)
+            await _edit(interaction, view.render(), view)
 
         async def back(self, interaction):
             if not await _ack(interaction):
@@ -791,16 +991,74 @@ def register_inotiawar_reward_commands(
         async def refresh(self, interaction):
             if not await _ack(interaction):
                 return
-            await _edit(interaction, self.render(), self)
+            try:
+                # Explicit, user-triggered verification reads only this one round.
+                # No polling or automatic refresh is added.
+                round_ref = self.session.reference.child("rounds").child(str(self.round_number))
+                latest_round = await _db_get(round_ref)
+                if not isinstance(latest_round, dict):
+                    latest_round = {}
+                normalized = normalize_season({
+                    "season_name": self.session.data.get("season_name", "Unnamed Season"),
+                    "rounds": {str(self.round_number): latest_round},
+                })["rounds"][str(self.round_number)]
+                self.session.data["rounds"][str(self.round_number)] = normalized
+                _log_ui(
+                    "round_verified_from_firebase",
+                    interaction,
+                    round=self.round_number,
+                    participants=len(normalized["participants"]),
+                )
+                await _edit(
+                    interaction,
+                    self.render() + "\n\n✅ ตรวจสอบกับ Firebase แล้ว ข้อมูลในหน้าจอตรงกับข้อมูลที่บันทึก",
+                    self,
+                )
+            except Exception as exc:
+                print(
+                    f"❌ IWREWARD ROUND VERIFY FAILED | season_key={self.session.season_key} | "
+                    f"round={self.round_number} | error={type(exc).__name__}: {str(exc)[:250]}",
+                    flush=True,
+                )
+                await _edit(interaction, f"❌ อ่านข้อมูลรอบจาก Firebase ไม่สำเร็จ: {str(exc)[:500]}", self)
 
     class RoundNamesView(AdminView):
         def __init__(self, session: RewardSession, round_number: int):
             super().__init__()
             self.session = session
             self.round_number = round_number
-            button = discord.ui.Button(label="กลับหน้ารอบ", style=discord.ButtonStyle.secondary)
-            button.callback = self.back
-            self.add_item(button)
+            self.pages = _round_summary_pages(self.session.data, round_number, discord)
+            self.page_index = 0
+            self.previous_button = discord.ui.Button(label="◀ ก่อนหน้า", style=discord.ButtonStyle.secondary, row=0)
+            self.previous_button.callback = self.previous_page
+            self.add_item(self.previous_button)
+            self.next_button = discord.ui.Button(label="ถัดไป ▶", style=discord.ButtonStyle.secondary, row=0)
+            self.next_button.callback = self.next_page
+            self.add_item(self.next_button)
+            back = discord.ui.Button(label="กลับหน้ารอบ", style=discord.ButtonStyle.secondary, row=0)
+            back.callback = self.back
+            self.add_item(back)
+            self._sync_navigation()
+
+        def _sync_navigation(self):
+            self.previous_button.disabled = self.page_index <= 0
+            self.next_button.disabled = self.page_index >= len(self.pages) - 1
+
+        def render(self):
+            self._sync_navigation()
+            return f"{self.pages[self.page_index]}\n\nหน้า {self.page_index + 1}/{len(self.pages)}"
+
+        async def _show_page(self, interaction, page_index):
+            if not await _ack(interaction):
+                return
+            self.page_index = max(0, min(page_index, len(self.pages) - 1))
+            await _edit(interaction, self.render(), self)
+
+        async def previous_page(self, interaction):
+            await self._show_page(interaction, self.page_index - 1)
+
+        async def next_page(self, interaction):
+            await self._show_page(interaction, self.page_index + 1)
 
         async def back(self, interaction):
             if not await _ack(interaction):
@@ -812,31 +1070,65 @@ def register_inotiawar_reward_commands(
         def __init__(self, session: RewardSession):
             super().__init__()
             self.session = session
-            self.selected_round: int | None = None
+            self.pages = _season_overview_pages(self.session.data, discord)
+            self.page_index = 0
+            self.mode = "overview"
             for number in ROUND_NUMBERS:
                 button = discord.ui.Button(label=f"ดูรอบ {number}", style=discord.ButtonStyle.secondary, row=0)
                 button.callback = self._round_callback(number)
                 self.add_item(button)
-            overview = discord.ui.Button(label="ภาพรวม 4 รอบ", style=discord.ButtonStyle.primary, row=1)
+            overview = discord.ui.Button(label="ภาพรวม + เงินต่อคน", style=discord.ButtonStyle.primary, row=1)
             overview.callback = self.show_overview
             self.add_item(overview)
-            back = discord.ui.Button(label="กลับ Season", style=discord.ButtonStyle.secondary, row=1)
+            self.previous_button = discord.ui.Button(label="◀ ก่อนหน้า", style=discord.ButtonStyle.secondary, row=1)
+            self.previous_button.callback = self.previous_page
+            self.add_item(self.previous_button)
+            self.next_button = discord.ui.Button(label="ถัดไป ▶", style=discord.ButtonStyle.secondary, row=1)
+            self.next_button.callback = self.next_page
+            self.add_item(self.next_button)
+            back = discord.ui.Button(label="กลับ Season", style=discord.ButtonStyle.secondary, row=2)
             back.callback = self.back
             self.add_item(back)
+            self._sync_navigation()
+
+        def _sync_navigation(self):
+            self.previous_button.disabled = self.page_index <= 0
+            self.next_button.disabled = self.page_index >= len(self.pages) - 1
+
+        def render(self) -> str:
+            self._sync_navigation()
+            return f"{self.pages[self.page_index]}\n\nหน้า {self.page_index + 1}/{len(self.pages)}"
+
+        async def _show_page(self, interaction, page_index: int):
+            if not await _ack(interaction):
+                return
+            self.page_index = max(0, min(page_index, len(self.pages) - 1))
+            await _edit(interaction, self.render(), self)
 
         def _round_callback(self, number):
             async def callback(interaction):
                 if not await _ack(interaction):
                     return
-                self.selected_round = number
-                await _edit(interaction, _round_summary_text(self.session.data, number, discord), self)
+                self.mode = f"round-{number}"
+                self.pages = _round_summary_pages(self.session.data, number, discord)
+                self.page_index = 0
+                await _edit(interaction, self.render(), self)
             return callback
 
         async def show_overview(self, interaction):
             if not await _ack(interaction):
                 return
-            self.selected_round = None
-            await _edit(interaction, _season_overview_text(self.session.data), self)
+            self.mode = "overview"
+            self.pages = _season_overview_pages(self.session.data, discord)
+            self.page_index = 0
+            _log_ui("attendance_summary_view", interaction, pages=len(self.pages))
+            await _edit(interaction, self.render(), self)
+
+        async def previous_page(self, interaction):
+            await self._show_page(interaction, self.page_index - 1)
+
+        async def next_page(self, interaction):
+            await self._show_page(interaction, self.page_index + 1)
 
         async def back(self, interaction):
             if not await _ack(interaction):
@@ -864,7 +1156,13 @@ def register_inotiawar_reward_commands(
                 amount = _parse_reward_amount(self.amount_input.value)
                 await _db_set(self.session.reference.child("reward_total_gold"), amount)
                 self.session.data["reward_total_gold"] = amount
-                await _followup(interaction, f"✅ บันทึกเงินรางวัลรวม Season **{amount:,} Gold** แล้ว (Firebase 1 Write)\nขั้นต่อไปกด Preview เพื่อตรวจสอบก่อนเผยแพร่")
+                _log_ui("reward_pool_saved", interaction, amount_gold=amount)
+                updated_view = SeasonPanelView(self.session)
+                await _followup_with_view(
+                    interaction,
+                    f"✅ บันทึกเงินรางวัลรวม Season **{amount:,} Gold** แล้ว\n{updated_view.render()}\nกด Preview เพื่อดูยอด Gold ของสมาชิกแต่ละคน",
+                    updated_view,
+                )
             except Exception as exc:
                 await _followup(interaction, f"❌ บันทึกเงินรางวัลไม่สำเร็จ: {str(exc)[:450]}")
 
@@ -895,15 +1193,44 @@ def register_inotiawar_reward_commands(
                 await _followup(interaction, f"❌ ตั้งค่าห้องรายงานไม่สำเร็จ: {str(exc)[:450]}")
 
     class PreviewView(AdminView):
-        def __init__(self, session: RewardSession):
+        def __init__(self, session: RewardSession, calculation: dict[str, Any]):
             super().__init__()
             self.session = session
-            publish = discord.ui.Button(label="ยืนยันเผยแพร่รายงาน", style=discord.ButtonStyle.success)
+            self.pages = _preview_pages(self.session.data, calculation, discord)
+            self.page_index = 0
+            publish = discord.ui.Button(label="ยืนยันเผยแพร่รายงาน", style=discord.ButtonStyle.success, row=0)
             publish.callback = self.publish
             self.add_item(publish)
-            back = discord.ui.Button(label="กลับ Season", style=discord.ButtonStyle.secondary)
+            self.previous_button = discord.ui.Button(label="◀ ก่อนหน้า", style=discord.ButtonStyle.secondary, row=1)
+            self.previous_button.callback = self.previous_page
+            self.add_item(self.previous_button)
+            self.next_button = discord.ui.Button(label="ถัดไป ▶", style=discord.ButtonStyle.secondary, row=1)
+            self.next_button.callback = self.next_page
+            self.add_item(self.next_button)
+            back = discord.ui.Button(label="กลับ Season", style=discord.ButtonStyle.secondary, row=1)
             back.callback = self.back
             self.add_item(back)
+            self._sync_navigation()
+
+        def _sync_navigation(self):
+            self.previous_button.disabled = self.page_index <= 0
+            self.next_button.disabled = self.page_index >= len(self.pages) - 1
+
+        def render(self) -> str:
+            self._sync_navigation()
+            return f"{self.pages[self.page_index]}\n\nหน้า {self.page_index + 1}/{len(self.pages)}"
+
+        async def _show_page(self, interaction, page_index: int):
+            if not await _ack(interaction):
+                return
+            self.page_index = max(0, min(page_index, len(self.pages) - 1))
+            await _edit(interaction, self.render(), self)
+
+        async def previous_page(self, interaction):
+            await self._show_page(interaction, self.page_index - 1)
+
+        async def next_page(self, interaction):
+            await self._show_page(interaction, self.page_index + 1)
 
         async def publish(self, interaction):
             await _publish(interaction, self.session)
@@ -973,8 +1300,23 @@ def register_inotiawar_reward_commands(
         async def show_summary(self, interaction):
             if not await _ack(interaction):
                 return
-            view = SeasonSummaryView(self.session)
-            await _edit(interaction, _season_overview_text(self.session.data), view)
+            try:
+                view = SeasonSummaryView(self.session)
+                _log_ui("attendance_summary_open", interaction, reward_pool=int(self.session.data.get("reward_total_gold", 0) or 0), pages=len(view.pages))
+                print(
+                    f"📊 IWREWARD SUMMARY READY | season_key={self.session.season_key} | "
+                    f"pages={len(view.pages)} | members={len({k for n in ROUND_NUMBERS for k in self.session.round_data(n)['participants']})} | "
+                    "firebase_reads=0 firebase_writes=0",
+                    flush=True,
+                )
+                await _edit(interaction, view.render(), view)
+            except Exception as exc:
+                print(
+                    f"❌ IWREWARD SUMMARY FAILED | season_key={self.session.season_key} | "
+                    f"error={type(exc).__name__}: {str(exc)[:300]}",
+                    flush=True,
+                )
+                await _edit(interaction, f"❌ สรุปข้อมูลไม่สำเร็จ: {str(exc)[:1_300]}", self)
 
         async def set_prize(self, interaction):
             if await _admin_allowed(interaction):
@@ -985,9 +1327,26 @@ def register_inotiawar_reward_commands(
                 return
             try:
                 calculation = calculate_reward(self.session.data)
-                view = PreviewView(self.session)
-                await _edit(interaction, _preview_text(self.session.data, calculation, discord), view)
+                view = PreviewView(self.session, calculation)
+                _log_ui(
+                    "preview_calculated",
+                    interaction,
+                    members=calculation["member_count"],
+                    units=calculation["total_units"],
+                    prize_gold=calculation["reward_total_gold"],
+                    pages=len(view.pages),
+                    missing_dates=",".join(map(str, calculation.get("missing_dates", []))) or "none",
+                )
+                print(
+                    f"🧮 IWREWARD PREVIEW RESULT | season_key={self.session.season_key} | "
+                    f"members={calculation['member_count']} | units={calculation['total_units']} | "
+                    f"payout_total={calculation['payout_total_gold']} | reward_total={calculation['reward_total_gold']} | "
+                    "firebase_reads=0 firebase_writes=0",
+                    flush=True,
+                )
+                await _edit(interaction, view.render(), view)
             except Exception as exc:
+                print(f"❌ IWREWARD PREVIEW FAILED | season_key={self.session.season_key} | error={type(exc).__name__}: {str(exc)[:300]}", flush=True)
                 await _edit(interaction, f"⚠️ ยังไม่พร้อมคำนวณ: {str(exc)[:1_450]}", self)
 
         async def publish(self, interaction):
@@ -1024,6 +1383,15 @@ def register_inotiawar_reward_commands(
             session.replace_data(latest)
             season = session.data
             calculation = calculate_reward(season)
+            if calculation.get("missing_dates"):
+                missing = ", ".join(map(str, calculation["missing_dates"]))
+                raise ValueError(f"ก่อนเผยแพร่ต้องกำหนดวันที่ให้ครบทั้ง 4 รอบ (ยังขาดรอบ {missing})")
+            print(
+                f"📣 IWREWARD PUBLISH START | season_key={session.season_key} | "
+                f"members={calculation['member_count']} | units={calculation['total_units']} | "
+                f"reward_total={calculation['reward_total_gold']}",
+                flush=True,
+            )
             channel_id = str(season.get("report_channel_id") or "")
             if not channel_id.isdigit():
                 raise ValueError("กรุณาเลือกห้องรายงานจากเมนูในหน้า Season ก่อนเผยแพร่")
@@ -1057,6 +1425,17 @@ def register_inotiawar_reward_commands(
                     value=f"วันที่ {_format_date(summary['date'])}\nสมาชิก {summary['participant_count']} คน",
                     inline=True,
                 )
+            payout_lines = [
+                f"• {_safe_display_name(discord, item['display_name'])}: **{item['gold']:,} Gold** ({item['attendance_count']}/4 รอบ)"
+                for item in calculation["allocations"][:8]
+            ]
+            if len(calculation["allocations"]) > 8:
+                payout_lines.append(f"… อีก {len(calculation['allocations']) - 8} คน ดูรายละเอียดครบในไฟล์ CSV")
+            embed.add_field(
+                name="เงินรางวัลรายสมาชิก (ตัวอย่าง)",
+                value="\n".join(payout_lines)[:1_024] or "ไม่มีสมาชิก",
+                inline=False,
+            )
             embed.add_field(
                 name="ยอดตรวจสอบ",
                 value=f"**{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
@@ -1077,6 +1456,11 @@ def register_inotiawar_reward_commands(
             )
             if message is None:
                 raise RuntimeError("Discord REST Guard ยังไม่อนุญาตให้ส่งรายงาน กรุณาลองใหม่ภายหลัง")
+            print(
+                f"✅ IWREWARD DISCORD PUBLISH SENT | season_key={session.season_key} | "
+                f"channel_id={channel.id} | message_id={getattr(message, 'id', '-')}",
+                flush=True,
+            )
 
             # The Discord post is already successful. If the small audit-marker write
             # fails, do not tell the owner to retry and accidentally publish duplicates.
@@ -1091,8 +1475,9 @@ def register_inotiawar_reward_commands(
                 })
             except Exception as audit_exc:
                 audit_saved = False
-                print(f"⚠️ Inotia reward report sent but publish marker write failed: {audit_exc!r}", flush=True)
+                print(f"⚠️ IWREWARD PUBLISH AUDIT WRITE FAILED | season_key={session.season_key} | {audit_exc!r}", flush=True)
             if audit_saved:
+                print(f"✅ IWREWARD PUBLISH AUDIT SAVED | season_key={session.season_key}", flush=True)
                 confirmation = (
                     f"✅ เผยแพร่รายงาน Season **{_safe_display_name(discord, season.get('season_name'))}** ไปยัง {channel.mention} แล้ว\n"
                     f"ส่ง 1 ข้อความพร้อม CSV | ยอดรวม **{calculation['payout_total_gold']:,} Gold** ตรงกับเงินรางวัลที่กำหนด"
@@ -1119,6 +1504,7 @@ def register_inotiawar_reward_commands(
     )
     @allowed_role()
     async def iwreward(interaction: discord.Interaction):
+        _log_ui("slash_command", interaction, command="iwreward")
         if interaction.guild is None:
             await interaction.response.send_message("คำสั่งนี้ใช้ได้เฉพาะภายใน Discord Server", ephemeral=True)
             return
@@ -1130,6 +1516,11 @@ def register_inotiawar_reward_commands(
             if not isinstance(metadata, dict):
                 metadata = {}
             view = HomeView(interaction, interaction.guild.id, metadata)
+            print(
+                f"✅ IWREWARD PANEL OPEN | guild={interaction.guild.id} | season_index_count={len(metadata)} | "
+                "firebase_reads=1 firebase_writes=0",
+                flush=True,
+            )
             await _edit(interaction, view.render(), view)
         except Exception as exc:
             print(f"❌ /iwreward control panel failed: {exc!r}", flush=True)
