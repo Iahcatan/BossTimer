@@ -83,7 +83,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V235_HIVENOTICE_MOVED_TO_JARVIS_2026-12-14 | BASE=V233_HIVE_TEXT_TRANSLATE_SUMMARY_2026-12-11"
+NOTICE_BF_PATCH_VERSION = "V236_BF_VOICE_OCCUPANCY_GRACE_2026-12-14 | BASE=SKYNET_V235_JARVIS_1_0_31_DEPLOY_PACKAGE"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -6253,6 +6253,16 @@ BF_WARNING_LATE_GRACE_SECONDS = max(
 BF_TTS_PREWARM_LEAD_SECONDS = max(
     5.0, float(os.environ.get("BF_TTS_PREWARM_LEAD_SECONDS", "15.0"))
 )
+# V236: wait briefly after the exact BF warning boundary for Discord voice-state
+# cache propagation or a member joining. The bot still speaks ONLY when a human is
+# present; it never joins an empty Voice channel. The grace is bounded to 15 seconds.
+try:
+    BF_VOICE_OCCUPANCY_GRACE_SECONDS = max(
+        0.0, min(15.0, float(os.environ.get("BF_VOICE_OCCUPANCY_GRACE_SECONDS", "8.0")))
+    )
+except (TypeError, ValueError):
+    BF_VOICE_OCCUPANCY_GRACE_SECONDS = 8.0
+bf_voice_wait_tasks = {}
 bf_tts_prewarm_cache = {}
 bf_tts_prewarm_tasks = {}
 # V209: a completed-but-empty prewarm must not be relaunched on each 0.2s loop tick.
@@ -10719,8 +10729,10 @@ async def check_bf_notifications():
     """Trigger BF warning at the exact 3-minute-before boundary.
 
     Example: BF starts at 14:00 -> warning target is exactly 13:57:00.
-    Voice/TTS remains on-demand and only speaks in occupied configured /setvoice rooms.
-    Text remains behind the central guarded time-critical Discord REST lane.
+    Voice/TTS remains on-demand: configured /setvoice rooms are preferred, then any
+    occupied Guild Voice room is eligible. V236 allows a short bounded occupancy grace
+    after the boundary, but never joins an empty Voice room. Text remains behind the
+    central guarded time-critical Discord REST lane.
     """
     global last_bf_notified_hour, last_bf_text_notified_hour, last_bf_voice_success_hour
     global bf_notify_enabled, bf_voice_diag_last_ts
@@ -10823,12 +10835,35 @@ async def check_bf_notifications():
                     )
             elif not occupied:
                 wait_key = f"bf-boundary-empty:{trigger_key}:{guild.id}"
-                if now_mono - bf_voice_diag_last_ts.get(wait_key, 0.0) >= 60.0:
+                existing_wait = bf_voice_wait_tasks.get(voice_task_key)
+                if BF_VOICE_OCCUPANCY_GRACE_SECONDS > 0 and (existing_wait is None or existing_wait.done()):
+                    # Hold the same BF inflight key while the short occupancy window is
+                    # monitored. The task performs cache-only reads and sends no REST
+                    # request until a human-occupied Voice target is actually found.
+                    _boss_voice_stage_inflight.add(voice_task_key)
+                    wait_task = asyncio.create_task(
+                        _wait_for_bf_voice_occupancy_then_run(
+                            guild,
+                            trigger_key,
+                            warning_time,
+                            initial_seconds_until_warning=seconds_until_warning,
+                        ),
+                        name=f"bf-voice-occupancy-wait-{guild.id}-{trigger_key}",
+                    )
+                    bf_voice_wait_tasks[voice_task_key] = wait_task
+                    print(
+                        f"⏳ BF VOICE WAIT OCCUPANCY | guild={guild.name} | "
+                        f"configured_setvoice={len(configured)} | guild_voice_channels={len(guild.voice_channels)} | "
+                        f"target_source={target_source} | grace_seconds={BF_VOICE_OCCUPANCY_GRACE_SECONDS:.1f} | "
+                        f"no Voice connection until a human is detected",
+                        flush=True,
+                    )
+                elif now_mono - bf_voice_diag_last_ts.get(wait_key, 0.0) >= 60.0:
                     bf_voice_diag_last_ts[wait_key] = now_mono
                     print(
-                        f"⏭️ BF VOICE SKIP | guild={guild.name} | no occupied Voice channel at warning boundary | "
+                        f"⏭️ BF VOICE SKIP | guild={guild.name} | no human-occupied Voice channel at warning boundary | "
                         f"configured_setvoice={len(configured)} | guild_voice_channels={len(guild.voice_channels)} | "
-                        f"target_source={target_source} | no late voice retry",
+                        f"target_source={target_source} | occupancy_grace_disabled",
                         flush=True,
                     )
             elif not undelivered:
@@ -10982,6 +11017,107 @@ async def _cleanup_bf_tts_task_refs():
     for key, task in list(bf_tts_prewarm_tasks.items()):
         if task.done():
             bf_tts_prewarm_tasks.pop(key, None)
+
+
+async def _wait_for_bf_voice_occupancy_then_run(
+    guild: discord.Guild,
+    trigger_key: str,
+    warning_time: datetime,
+    *,
+    initial_seconds_until_warning: float = 0.0,
+):
+    """Wait briefly for a human-occupied BF Voice target, then run once.
+
+    This is BF-specific and cache-only while waiting. It preserves /setvoice priority
+    and the existing fallback to any occupied Guild Voice room. No Voice connection,
+    Discord REST request, TTS generation, or late announcement occurs while the target
+    rooms remain empty. The absolute deadline is anchored to the warning boundary so a
+    delayed scheduler tick cannot extend the configured grace window.
+    """
+    voice_task_key = ("bf", str(trigger_key), int(guild.id))
+    started_mono = time.monotonic()
+    already_late = max(0.0, -float(initial_seconds_until_warning or 0.0))
+    remaining_grace = max(0.0, BF_VOICE_OCCUPANCY_GRACE_SECONDS - already_late)
+    deadline = started_mono + remaining_grace
+    check_interval = 0.5
+
+    try:
+        # Check once immediately, then wait in small intervals for voice-state cache
+        # propagation/member arrival. This task is unique per guild + BF trigger.
+        first_check = True
+        while first_check or time.monotonic() < deadline:
+            first_check = False
+            try:
+                configured, occupied, target_source = _get_bf_voice_targets(guild)
+            except Exception as exc:
+                configured, occupied, target_source = [], [], "target-selection-error"
+                print(
+                    f"⚠️ BF VOICE OCCUPANCY RECHECK FAILED | guild={guild.name} | {exc!r}",
+                    flush=True,
+                )
+
+            if occupied:
+                latest_seconds_until_warning = (warning_time - datetime.now(TZ_THAI)).total_seconds()
+                print(
+                    f"✅ BF VOICE OCCUPANCY DETECTED | guild={guild.name} | "
+                    f"occupied={len(occupied)} | configured_setvoice={len(configured)} | "
+                    f"target_source={target_source} | wait_elapsed={time.monotonic() - started_mono:.2f}s | "
+                    f"warning_lag={max(0.0, -latest_seconds_until_warning):.2f}s",
+                    flush=True,
+                )
+                await _run_bf_voice_for_guild(
+                    guild,
+                    trigger_key,
+                    latest_seconds_until_warning,
+                )
+                return
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(check_interval, remaining))
+
+        try:
+            configured, occupied, target_source = _get_bf_voice_targets(guild)
+        except Exception as exc:
+            configured, occupied, target_source = [], [], "target-selection-error"
+            print(
+                f"⚠️ BF VOICE FINAL OCCUPANCY CHECK FAILED | guild={guild.name} | {exc!r}",
+                flush=True,
+            )
+        if occupied:
+            latest_seconds_until_warning = (warning_time - datetime.now(TZ_THAI)).total_seconds()
+            print(
+                f"✅ BF VOICE OCCUPANCY DETECTED AT DEADLINE | guild={guild.name} | "
+                f"occupied={len(occupied)} | target_source={target_source} | "
+                f"wait_elapsed={time.monotonic() - started_mono:.2f}s",
+                flush=True,
+            )
+            await _run_bf_voice_for_guild(guild, trigger_key, latest_seconds_until_warning)
+            return
+
+        print(
+            f"⏭️ BF VOICE SKIP AFTER GRACE | guild={guild.name} | trigger={trigger_key} | "
+            f"no human-occupied Voice channel within {BF_VOICE_OCCUPANCY_GRACE_SECONDS:.1f}s | "
+            f"configured_setvoice={len(configured)} | guild_voice_channels={len(guild.voice_channels)} | "
+            f"target_source={target_source} | no empty-room connection attempted",
+            flush=True,
+        )
+    except asyncio.CancelledError:
+        print(
+            f"⏭️ BF VOICE OCCUPANCY WAIT CANCELLED | guild={guild.name} | trigger={trigger_key}",
+            flush=True,
+        )
+        raise
+    except Exception as exc:
+        print(
+            f"❌ BF VOICE OCCUPANCY WAIT ERROR | guild={guild.name} | trigger={trigger_key} | {exc!r}",
+            flush=True,
+        )
+        traceback.print_exc()
+    finally:
+        bf_voice_wait_tasks.pop(voice_task_key, None)
+        _boss_voice_stage_inflight.discard(voice_task_key)
 
 
 async def _run_bf_voice_for_guild(guild: discord.Guild, trigger_key: str, seconds_until_warning: float):
@@ -16187,11 +16323,11 @@ def validate_runtime_integrity():
         raise RuntimeError("V46 integrity check failed; missing functions: " + ", ".join(missing))
     direct = [cmd.name for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Command)]
     if len(direct) != 23:
-        raise RuntimeError(f"V235 integrity check failed; expected 22 direct slash commands, found {len(direct)}")
+        raise RuntimeError(f"V236 integrity check failed; expected 22 direct slash commands, found {len(direct)}")
     group = next((cmd for cmd in bot.tree.get_commands() if isinstance(cmd, app_commands.Group) and cmd.name == "add"), None)
     if group is None or not any(sub.name == "boss" for sub in group.commands):
         raise RuntimeError("V79 integrity check failed; /add boss subcommand missing")
-    print("✅ V235 integrity check passed | 22 direct + /add boss = 23 command paths | /hivenotice is owned by JARVIS | Legacy Boss/Voice paths preserved", flush=True)
+    print("✅ V236 integrity check passed | 22 direct + /add boss = 23 command paths | /hivenotice is owned by JARVIS | Legacy Boss/Voice paths preserved", flush=True)
 
 
 async def run_bot_with_backoff(token: str):
@@ -16571,10 +16707,10 @@ def _run_v47_command_integrity_check():
         print(f"❌ V50 integrity failure | missing symbols: {missing}", flush=True)
         raise RuntimeError(f"V50 integrity failure: {missing}")
     if len(direct_names) != 22:
-        print(f"⚠️ V235 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
+        print(f"⚠️ V236 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
     else:
         print(
-            f"✅ V235 command integrity check passed | 22 direct + /add boss = 23 command paths | "
+            f"✅ V236 command integrity check passed | 22 direct + /add boss = 23 command paths | "
             f"direct={', '.join(direct_names)}",
             flush=True,
         )

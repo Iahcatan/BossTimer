@@ -1,4 +1,4 @@
-# V235_HIVENOTICE_MOVED_TO_JARVIS_2026-12-14 | BASE=V233_HIVE_TEXT_TRANSLATE_SUMMARY_2026-12-11
+# V236_BF_VOICE_OCCUPANCY_GRACE_2026-12-14 | BASE=SKYNET_V235_JARVIS_1_0_31_DEPLOY_PACKAGE
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V235_HIVENOTICE_MOVED_TO_JARVIS_2026-12-14"
+EXPECTED_BOT_PATCH_PREFIX = "V236_BF_VOICE_OCCUPANCY_GRACE_2026-12-14"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V235 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V236 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
