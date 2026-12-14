@@ -83,7 +83,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V236_BF_VOICE_OCCUPANCY_GRACE_2026-12-14 | BASE=SKYNET_V235_JARVIS_1_0_31_DEPLOY_PACKAGE"
+NOTICE_BF_PATCH_VERSION = "V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14 | BASE=V237_INOTIAWAR_REWARD_CALCULATOR_2026-12-14"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -16307,6 +16307,26 @@ async def bossvoice_command(interaction: discord.Interaction, enabled: bool):
 
 
 
+# -----------------------------------------------------------------------------
+# V238: Low-traffic Inotia War Season Reward Control Panel
+# Adds one direct /iwreward command; all 22 existing direct commands and /add boss
+# remain registered with their original callbacks and behavior.
+# -----------------------------------------------------------------------------
+from inotiawar_rewards import register_inotiawar_reward_commands
+
+register_inotiawar_reward_commands(
+    bot=bot,
+    app_commands=app_commands,
+    discord=discord,
+    db=db,
+    allowed_role=has_allowed_role,
+    safe_ack=_safe_interaction_ack,
+    guarded_followup=guarded_interaction_followup_send,
+    guarded_edit=guarded_interaction_edit_original,
+    guarded_discord_call=guarded_discord_call,
+)
+
+
 def validate_runtime_integrity():
     """Fail fast before Gateway startup if critical functions/commands were accidentally dropped."""
     required_funcs = [
@@ -16628,6 +16648,7 @@ EXPECTED_SLASH_COMMANDS = {
     "vip",
     "inotiawar",
     "weeklyguild",
+    "iwreward",
 }
 
 
@@ -16667,7 +16688,7 @@ def _run_v38_integrity_check():
                 f"actual={sorted(command_paths)}"
             )
         print(
-            f"✅ V38 integrity check passed | functions={len(REQUIRED_PATCH_FUNCTIONS)} "
+            f"✅ V238 integrity check passed | functions={len(REQUIRED_PATCH_FUNCTIONS)} "
             f"slash_commands={len(command_paths)}"
         , flush=True)
     else:
@@ -16706,11 +16727,11 @@ def _run_v47_command_integrity_check():
     if missing:
         print(f"❌ V50 integrity failure | missing symbols: {missing}", flush=True)
         raise RuntimeError(f"V50 integrity failure: {missing}")
-    if len(direct_names) != 22:
-        print(f"⚠️ V236 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
+    if len(direct_names) != 23:
+        print(f"⚠️ V238 command count unexpected at import time | direct={len(direct_names)} | commands={direct_names}", flush=True)
     else:
         print(
-            f"✅ V236 command integrity check passed | 22 direct + /add boss = 23 command paths | "
+            f"✅ V238 command integrity check passed | 22 existing direct + /iwreward = 23 direct + /add boss = 24 command paths | "
             f"direct={', '.join(direct_names)}",
             flush=True,
         )

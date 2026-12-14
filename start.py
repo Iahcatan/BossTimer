@@ -1,4 +1,4 @@
-# V236_BF_VOICE_OCCUPANCY_GRACE_2026-12-14 | BASE=SKYNET_V235_JARVIS_1_0_31_DEPLOY_PACKAGE
+# V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14 | BASE=V237_INOTIAWAR_REWARD_CALCULATOR_2026-12-14
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V236_BF_VOICE_OCCUPANCY_GRACE_2026-12-14"
+EXPECTED_BOT_PATCH_PREFIX = "V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py and start.py from the same V236 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py, start.py and inotiawar_rewards.py from the same V238 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
@@ -501,12 +501,45 @@ async def sync_commands_once():
                         if getattr(command, "name", None)
                     )
                     remote_name_set = set(remote_names)
+                    # V238 changes /iwreward from a 9-subcommand group to one direct
+                    # control-panel command. Qualified command names alone cannot detect
+                    # that schema change, because both old and new schemas are named
+                    # simply "iwreward" at the top level. Inspect the remote option tree
+                    # and force exactly one Guild sync when legacy subcommands remain.
+                    local_iwreward = next((cmd for cmd in local_commands if cmd.name == "iwreward"), None)
+                    local_iwreward_is_group = isinstance(local_iwreward, app_commands.Group)
+                    remote_iwreward = next((cmd for cmd in remote_commands if getattr(cmd, "name", None) == "iwreward"), None)
+                    remote_iwreward_options = getattr(remote_iwreward, "options", None) or []
+                    remote_iwreward_has_subcommands = False
+                    for option in remote_iwreward_options:
+                        raw_option_type = getattr(option, "type", 0)
+                        try:
+                            option_type = int(raw_option_type)
+                        except (TypeError, ValueError):
+                            try:
+                                option_type = int(getattr(raw_option_type, "value", 0))
+                            except (TypeError, ValueError):
+                                option_type = 0
+                        if option_type in {1, 2}:
+                            remote_iwreward_has_subcommands = True
+                            break
+                    iwreward_schema_mismatch = (
+                        local_iwreward is not None
+                        and local_iwreward_is_group != remote_iwreward_has_subcommands
+                    )
+                    if iwreward_schema_mismatch:
+                        log(
+                            "🔄 V238 /iwreward schema migration required | "
+                            f"local_group={local_iwreward_is_group} | "
+                            f"remote_has_subcommands={remote_iwreward_has_subcommands}"
+                        )
                     log(
                         f"🔎 Guild command verification: {guild.name} ({guild.id}) -> "
                         f"remote={len(remote_names)} local={len(local_name_set)}"
                     )
 
-                    if remote_name_set == local_name_set and len(remote_names) == len(command_names):
+                    if (remote_name_set == local_name_set and len(remote_names) == len(command_names)
+                            and not iwreward_schema_mismatch):
                         log(
                             f"✅ Guild command set already current | {guild.name} ({guild.id}) -> "
                             f"{len(remote_names)} commands | sync skipped"
@@ -516,8 +549,9 @@ async def sync_commands_once():
                             f"🔄 Guild command set differs | {guild.name} ({guild.id}) | "
                             f"remote={', '.join(remote_names)} | local={', '.join(command_names)}"
                         )
-                        # First V235 startup removes the stale remote /hivenotice command.
-                        # The exact-name check above skips all later unnecessary bulk syncs.
+                        # First V238 startup reconciles the /iwreward schema (and any
+                        # stale command names). Exact names + schema are checked later,
+                        # so subsequent restarts skip unnecessary bulk syncs.
                         bot_module.bot.tree.clear_commands(guild=guild)
                         bot_module.bot.tree.copy_global_to(guild=guild)
                         command_sync_performed = True
