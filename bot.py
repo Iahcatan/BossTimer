@@ -83,7 +83,7 @@ if not firebase_admin._apps:
 # ⚙️ ซ่อน Log แจ้งเตือนที่ไม่จำเป็นจาก Discord.py
 # ==========================================
 
-NOTICE_BF_PATCH_VERSION = "V239_INOTIAWAR_REWARD_DISPLAY_AND_PERSISTENCE_FIX_2026-12-14 | BASE=V238_INOTIAWAR_REWARD_SIMPLE_CONTROL_PANEL_2026-12-14"
+NOTICE_BF_PATCH_VERSION = "V240_INOTIAWAR_OFFLINE_DISCORD_REPORT_2026-12-14 | BASE=V239_INOTIAWAR_REWARD_DISPLAY_AND_PERSISTENCE_FIX_2026-12-14"
 
 # V57 runtime split:
 # - web = Render Dashboard/Firebase/API only; NEVER starts Discord Gateway.
@@ -16308,9 +16308,9 @@ async def bossvoice_command(interaction: discord.Interaction, enabled: bool):
 
 
 # -----------------------------------------------------------------------------
-# V239: Low-traffic Inotia War Season Reward Control Panel with payout display and data telemetry
+# V240: In-process Inotia War Reward Panel; Discord-only result publishing; no reward Firebase access
 # Adds one direct /iwreward command; all 22 existing direct commands and /add boss
-# remain registered with their original callbacks and behavior.
+# remain registered with their original callbacks and behavior. Reward data is RAM-only.
 # -----------------------------------------------------------------------------
 from inotiawar_rewards import register_inotiawar_reward_commands
 
@@ -16318,7 +16318,6 @@ register_inotiawar_reward_commands(
     bot=bot,
     app_commands=app_commands,
     discord=discord,
-    db=db,
     allowed_role=has_allowed_role,
     safe_ack=_safe_interaction_ack,
     guarded_followup=guarded_interaction_followup_send,
