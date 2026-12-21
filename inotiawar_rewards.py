@@ -1,4 +1,4 @@
-"""In-process Inotia War reward control panel for SKYNET V240.
+"""In-process Inotia War Gold + TOKEN reward control panel for SKYNET V241.
 
 All reward-entry data is held in process memory only. This module performs
 NO Firebase reads or writes and creates NO listeners, polling loops, schedulers,
@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 ROUND_NUMBERS = (1, 2, 3, 4)
 MAX_REWARD_GOLD = 9_007_199_254_740_991
+MAX_REWARD_TOKEN = 9_007_199_254_740_991
 MAX_NAME_LENGTH = 48
 MAX_NAMES_PER_SUBMISSION = 100
 MAX_PANEL_TEXT = 1_900
@@ -50,6 +51,7 @@ def _report_signature(season_key: str, calculation: dict[str, Any], channel_id: 
         str(season_key),
         str(channel_id),
         str(calculation.get("reward_total_gold", 0)),
+        str(calculation.get("reward_total_token", 0)),
         str(calculation.get("total_units", 0)),
     ]
     for number in ROUND_NUMBERS:
@@ -58,7 +60,8 @@ def _report_signature(season_key: str, calculation: dict[str, Any], channel_id: 
         rows.append(f"R{number}|{item.get('date', '')}|{item.get('participant_count', 0)}|{attendees}")
     for item in calculation["allocations"]:
         rows.append(
-            f"{item.get('member_key', '')}|{item.get('attendance_count', 0)}|{item.get('gold', 0)}"
+            f"{item.get('member_key', '')}|{item.get('attendance_count', 0)}|"
+            f"{item.get('gold', 0)}|{item.get('token', 0)}"
         )
     return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
 
@@ -110,16 +113,30 @@ def _validate_date(value: str) -> str:
     return parsed.isoformat()
 
 
-def _parse_reward_amount(value: str) -> int:
+def _parse_integer_pool(value: str, currency: str, *, allow_zero: bool = False) -> int:
     raw = str(value or "").strip().replace(",", "").replace(" ", "")
+    if not raw and allow_zero:
+        return 0
     if not raw or not raw.isdigit():
-        raise ValueError("กรุณากรอกเงินรางวัลเป็นจำนวนเต็ม เช่น 100000000")
+        raise ValueError(f"กรุณากรอกจำนวน {currency} เป็นจำนวนเต็ม เช่น 100000")
     amount = int(raw)
-    if amount <= 0:
-        raise ValueError("เงินรางวัลต้องมากกว่า 0 Gold")
-    if amount > MAX_REWARD_GOLD:
-        raise ValueError(f"เงินรางวัลสูงสุดที่รองรับคือ {MAX_REWARD_GOLD:,} Gold")
+    if amount < 0 or (amount == 0 and not allow_zero):
+        qualifier = "ต้องไม่ติดลบ" if allow_zero else "ต้องมากกว่า 0"
+        raise ValueError(f"จำนวน {currency} {qualifier}")
+    maximum = MAX_REWARD_TOKEN if currency.upper() == "TOKEN" else MAX_REWARD_GOLD
+    if amount > maximum:
+        raise ValueError(f"จำนวน {currency} สูงสุดที่รองรับคือ {maximum:,}")
     return amount
+
+
+def _parse_reward_amount(value: str) -> int:
+    """Parse an optional Gold pool; the combined Gold + TOKEN total must be positive."""
+    return _parse_integer_pool(value, "Gold", allow_zero=True)
+
+
+def _parse_token_amount(value: str) -> int:
+    """TOKEN pool is optional; blank/zero means that this Season has no TOKEN pool."""
+    return _parse_integer_pool(value, "TOKEN", allow_zero=True)
 
 
 def _format_date(value: str | None) -> str:
@@ -213,6 +230,7 @@ def normalize_season(raw: dict[str, Any]) -> dict[str, Any]:
     result["rounds"] = rounds
     result.setdefault("season_name", "Unnamed Season")
     result.setdefault("reward_total_gold", 0)
+    result.setdefault("reward_total_token", 0)
     return result
 
 
@@ -222,13 +240,23 @@ def _round_date_gaps(season: dict[str, Any]) -> list[int]:
 
 
 def calculate_reward(season: dict[str, Any]) -> dict[str, Any]:
-    """Allocate an integer Gold pool proportionally to 1–4 round participations."""
+    """Allocate Gold and TOKEN pools independently using identical 1–4 attendance weights.
+
+    Both pools use integer largest-remainder allocation so each distributed total is
+    exactly equal to the entered pool. Either pool may be zero, but at least one
+    currency must have a positive total. No data is read from or written to Firebase.
+    """
     season = normalize_season(season)
-    prize_total = int(season.get("reward_total_gold", 0) or 0)
-    if prize_total <= 0:
-        raise ValueError("กรุณากรอกเงินรางวัลรวมของ Season ก่อนคำนวณ")
-    if prize_total > MAX_REWARD_GOLD:
+    gold_total = int(season.get("reward_total_gold", 0) or 0)
+    token_total = int(season.get("reward_total_token", 0) or 0)
+    if gold_total < 0:
+        raise ValueError("จำนวน Gold ต้องไม่ติดลบ")
+    if gold_total > MAX_REWARD_GOLD:
         raise ValueError(f"เงินรางวัลสูงสุดที่รองรับคือ {MAX_REWARD_GOLD:,} Gold")
+    if token_total < 0 or token_total > MAX_REWARD_TOKEN:
+        raise ValueError(f"จำนวน TOKEN ต้องอยู่ระหว่าง 0 ถึง {MAX_REWARD_TOKEN:,}")
+    if gold_total <= 0 and token_total <= 0:
+        raise ValueError("กรุณากรอกยอด Gold หรือ TOKEN อย่างน้อยหนึ่งประเภทก่อนคำนวณ")
 
     # Dates are descriptive metadata, not part of the participation-weight formula.
     # Allow Preview/Summary before all dates are entered; final Publish still requires
@@ -257,44 +285,62 @@ def calculate_reward(season: dict[str, Any]) -> dict[str, Any]:
     if total_units <= 0:
         raise ValueError("ยังไม่มีรายชื่อสมาชิกในทั้ง 4 รอบ")
 
+    # Calculate each reward pool separately but with the exact same attendance weights.
+    # Largest-remainder distribution guarantees integer payouts and exact pool totals.
+    gold_remainders: list[tuple[int, str]] = []
+    token_remainders: list[tuple[int, str]] = []
+    allocated_gold = 0
+    allocated_token = 0
     allocations: list[dict[str, Any]] = []
-    remainder_order: list[tuple[int, str]] = []
-    allocated_total = 0
     for member_key, item in aggregated.items():
         count = int(item["attendance_count"])
-        base_gold, remainder = divmod(prize_total * count, total_units)
-        allocated_total += base_gold
+        gold_base, gold_rem = divmod(gold_total * count, total_units)
+        token_base, token_rem = divmod(token_total * count, total_units)
+        allocated_gold += gold_base
+        allocated_token += token_base
+        gold_remainders.append((gold_rem, member_key))
+        token_remainders.append((token_rem, member_key))
         allocations.append({
             "member_key": member_key,
             "display_name": str(item["display_name"]),
             "attendance_count": count,
             "share_percent": (count * 100.0) / total_units,
-            "gold": base_gold,
+            "gold": gold_base,
+            "token": token_base,
         })
-        remainder_order.append((remainder, member_key))
 
-    remaining_gold = prize_total - allocated_total
-    remainder_order.sort(key=lambda pair: (-pair[0], pair[1]))
-    bonus_keys = {key for _remainder, key in remainder_order[:remaining_gold]}
+    remaining_gold = gold_total - allocated_gold
+    remaining_token = token_total - allocated_token
+    gold_remainders.sort(key=lambda pair: (-pair[0], pair[1]))
+    token_remainders.sort(key=lambda pair: (-pair[0], pair[1]))
+    gold_bonus_keys = {key for _remainder, key in gold_remainders[:remaining_gold]}
+    token_bonus_keys = {key for _remainder, key in token_remainders[:remaining_token]}
     for item in allocations:
-        if item["member_key"] in bonus_keys:
+        if item["member_key"] in gold_bonus_keys:
             item["gold"] += 1
+        if item["member_key"] in token_bonus_keys:
+            item["token"] += 1
 
     allocations.sort(key=lambda item: (
         -int(item["attendance_count"]),
         str(item["display_name"]).casefold(),
         str(item["member_key"]),
     ))
-    payout_total = sum(int(item["gold"]) for item in allocations)
-    if payout_total != prize_total:
-        raise ArithmeticError(f"ยอดจัดสรรไม่ตรงกับเงินรางวัล: {payout_total} != {prize_total}")
+    payout_gold = sum(int(item["gold"]) for item in allocations)
+    payout_token = sum(int(item["token"]) for item in allocations)
+    if payout_gold != gold_total:
+        raise ArithmeticError(f"ยอดจัดสรร Gold ไม่ตรงกับเงินรางวัล: {payout_gold} != {gold_total}")
+    if payout_token != token_total:
+        raise ArithmeticError(f"ยอดจัดสรร TOKEN ไม่ตรงกับจำนวน TOKEN: {payout_token} != {token_total}")
 
     return {
         "season_name": str(season.get("season_name") or "Unnamed Season"),
-        "reward_total_gold": prize_total,
+        "reward_total_gold": gold_total,
+        "reward_total_token": token_total,
         "total_units": total_units,
         "member_count": len(allocations),
-        "payout_total_gold": payout_total,
+        "payout_total_gold": payout_gold,
+        "payout_total_token": payout_token,
         "allocations": allocations,
         "round_summary": round_summary,
         "missing_dates": missing_dates,
@@ -363,7 +409,7 @@ def _round_summary_pages(season: dict[str, Any], round_number: int, discord_modu
 
 
 def _season_overview_pages(season: dict[str, Any], discord_module) -> list[str]:
-    """Season summary with explicit per-person Gold amounts when a prize pool exists."""
+    """Season summary with both Gold and TOKEN allocation when configured."""
     season = normalize_season(season)
     all_keys: set[str] = set()
     total_units = 0
@@ -380,17 +426,19 @@ def _season_overview_pages(season: dict[str, Any], discord_module) -> list[str]:
         f"จำนวนการเข้าร่วมรวม: **{total_units} ครั้ง**",
     ])
 
-    prize_total = int(season.get("reward_total_gold", 0) or 0)
-    if prize_total <= 0:
+    gold_total = int(season.get("reward_total_gold", 0) or 0)
+    token_total = int(season.get("reward_total_token", 0) or 0)
+    if gold_total <= 0 and token_total <= 0:
         lines.extend([
-            "เงินรางวัลรวม: **ยังไม่ได้กรอก**",
-            "บันทึกรายชื่อได้ตามปกติ แล้วกรอกเงินรางวัลรวมภายหลังเพื่อดูยอด Gold ต่อคน",
+            "เงินรางวัล Gold: **ยังไม่ได้กรอก**",
+            "TOKEN รวม: **ยังไม่ได้กรอก**",
+            "กรอกยอด Gold, TOKEN หรือทั้งสองประเภทภายหลังจากคีย์รายชื่อครบได้",
         ])
         return _paginate_lines(lines)
 
-    lines.append(f"เงินรางวัลรวม: **{prize_total:,} Gold**")
+    lines.append(f"เงินรางวัลรวม: **{gold_total:,} Gold** | **{token_total:,} TOKEN**")
     if total_units <= 0:
-        lines.extend(["", "⚠️ ยังไม่มีสมาชิกในทั้ง 4 รอบ จึงยังคำนวณเงินต่อคนไม่ได้"])
+        lines.extend(["", "⚠️ ยังไม่มีสมาชิกในทั้ง 4 รอบ จึงยังคำนวณรางวัลต่อคนไม่ได้"])
         return _paginate_lines(lines)
 
     calculation = calculate_reward(season)
@@ -399,18 +447,19 @@ def _season_overview_pages(season: dict[str, Any], discord_module) -> list[str]:
         lines.extend(["", f"⚠️ ยังไม่ได้กำหนดวันที่รอบ: {gaps} — คำนวณส่วนแบ่งจากรายชื่อได้แล้ว"])
     lines.extend([
         "",
-        "**💰 เงินรางวัลที่สมาชิกแต่ละคนได้รับ**",
-        "คำนวณจากจำนวนรอบที่เข้าร่วม / จำนวนการเข้าร่วมรวมทั้งหมด",
+        "**💰 TOKEN และ Gold ที่สมาชิกแต่ละคนได้รับ**",
+        "คำนวณจากจำนวนรอบที่เข้าร่วม / จำนวนการเข้าร่วมรวมทั้งหมด โดยใช้สัดส่วนเดียวกัน",
     ])
     for item in calculation["allocations"]:
         lines.append(
             f"• {_safe_display_name(discord_module, item['display_name'])} — "
             f"{item['attendance_count']}/4 รอบ — {item['share_percent']:.2f}% — "
-            f"**{item['gold']:,} Gold**"
+            f"**{item['gold']:,} Gold** | **{item['token']:,} TOKEN**"
         )
     lines.extend([
         "",
-        f"✅ ยอดตรวจสอบ: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
+        f"✅ ตรวจสอบ Gold: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
+        f"✅ ตรวจสอบ TOKEN: **{calculation['payout_total_token']:,} / {calculation['reward_total_token']:,} TOKEN**",
     ])
     return _paginate_lines(lines)
 
@@ -432,11 +481,12 @@ def _season_overview_text(season: dict[str, Any], discord_module=None) -> str:
 
 def _preview_pages(season: dict[str, Any], calculation: dict[str, Any], discord_module) -> list[str]:
     lines = [
-        f"🧮 **Preview เงินรางวัล — Season {season.get('season_name', '')}**",
+        f"🧮 **Preview รางวัล Gold + TOKEN — Season {season.get('season_name', '')}**",
         f"เงินรางวัลรวม: **{calculation['reward_total_gold']:,} Gold**",
+        f"TOKEN รวม: **{calculation['reward_total_token']:,} TOKEN**",
         f"สมาชิก: **{calculation['member_count']} คน** | การเข้าร่วมรวม: **{calculation['total_units']} ครั้ง**",
         "",
-        "**ส่วนแบ่งสมาชิก**",
+        "**ส่วนแบ่งสมาชิก (ใช้สัดส่วนเดียวกันทั้ง Gold และ TOKEN)**",
     ]
     if calculation.get("missing_dates"):
         missing = ", ".join(map(str, calculation["missing_dates"]))
@@ -444,11 +494,13 @@ def _preview_pages(season: dict[str, Any], calculation: dict[str, Any], discord_
     for row in calculation["allocations"]:
         lines.append(
             f"• {_safe_display_name(discord_module, row['display_name'])} — "
-            f"{row['attendance_count']}/4 รอบ — {row['share_percent']:.2f}% — **{row['gold']:,} Gold**"
+            f"{row['attendance_count']}/4 รอบ — {row['share_percent']:.2f}% — "
+            f"**{row['gold']:,} Gold** | **{row['token']:,} TOKEN**"
         )
     lines.extend([
         "",
-        f"✅ ยอดตรวจสอบ: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
+        f"✅ ตรวจสอบ Gold: **{calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold**",
+        f"✅ ตรวจสอบ TOKEN: **{calculation['payout_total_token']:,} / {calculation['reward_total_token']:,} TOKEN**",
     ])
     return _paginate_lines(lines)
 
@@ -543,6 +595,7 @@ def register_inotiawar_reward_commands(
             "guild_id": str(guild_id),
             "created_at": now,
             "reward_total_gold": 0,
+            "reward_total_token": 0,
             "report_channel_id": "",
             "rounds": {
                 str(number): {"date": "", "participants": {}}
@@ -1023,32 +1076,50 @@ def register_inotiawar_reward_commands(
 
     class RewardAmountModal(discord.ui.Modal):
         def __init__(self, session: RewardSession):
-            super().__init__(title="กำหนดเงินรางวัลรวมของ Season", timeout=300)
+            super().__init__(title="กำหนดยอด Gold และ TOKEN ของ Season", timeout=300)
             self.session = session
             self.amount_input = discord.ui.TextInput(
-                label="ยอดเงินรางวัลรวม (Gold)",
-                placeholder="100000000",
+                label="ยอดเงินรางวัลรวม (Gold) — เว้นว่าง/0 ได้",
+                placeholder="เช่น 100000000 (ไม่มี Gold ให้ใส่ 0)",
                 default=str(session.data.get("reward_total_gold") or ""),
                 max_length=24,
-                required=True,
+                required=False,
+            )
+            self.token_input = discord.ui.TextInput(
+                label="จำนวน TOKEN รวม (เว้นว่างหรือ 0 ได้)",
+                placeholder="เช่น 5000 (ไม่มีกอง TOKEN ให้ใส่ 0)",
+                default=str(session.data.get("reward_total_token") or ""),
+                max_length=24,
+                required=False,
             )
             self.add_item(self.amount_input)
+            self.add_item(self.token_input)
 
         async def on_submit(self, interaction):
             if not await _admin_allowed(interaction) or not await _ack(interaction):
                 return
             try:
-                amount = _parse_reward_amount(self.amount_input.value)
-                self.session.data["reward_total_gold"] = amount
-                _log_ui("reward_pool_set_memory_only", interaction, amount_gold=amount)
+                amount_gold = _parse_reward_amount(self.amount_input.value)
+                amount_token = _parse_token_amount(self.token_input.value)
+                if amount_gold <= 0 and amount_token <= 0:
+                    raise ValueError("กรุณากรอกยอด Gold หรือ TOKEN อย่างน้อยหนึ่งประเภท")
+                self.session.data["reward_total_gold"] = amount_gold
+                self.session.data["reward_total_token"] = amount_token
+                _log_ui(
+                    "reward_pools_set_memory_only",
+                    interaction,
+                    amount_gold=amount_gold,
+                    amount_token=amount_token,
+                )
                 updated_view = SeasonPanelView(self.session)
                 await _followup_with_view(
                     interaction,
-                    f"✅ ตั้งเงินรางวัลรวม Season **{amount:,} Gold** ในหน่วยความจำแล้ว\n{updated_view.render()}\nกด Preview เพื่อดูยอด Gold ของสมาชิกแต่ละคน",
+                    f"✅ ตั้งรางวัล Season ในหน่วยความจำแล้ว: **{amount_gold:,} Gold** และ **{amount_token:,} TOKEN**\n"
+                    f"{updated_view.render()}\nกด Preview เพื่อดู Gold และ TOKEN ที่สมาชิกแต่ละคนได้รับ",
                     updated_view,
                 )
             except Exception as exc:
-                await _followup(interaction, f"❌ ตั้งเงินรางวัลไม่สำเร็จ: {str(exc)[:450]}")
+                await _followup(interaction, f"❌ ตั้งยอดรางวัลไม่สำเร็จ: {str(exc)[:450]}")
 
     class ReportChannelSelect(discord.ui.ChannelSelect):
         def __init__(self, session: RewardSession):
@@ -1136,7 +1207,7 @@ def register_inotiawar_reward_commands(
             summary = discord.ui.Button(label="สรุปการเข้าร่วม", style=discord.ButtonStyle.secondary, row=1)
             summary.callback = self.show_summary
             self.add_item(summary)
-            prize = discord.ui.Button(label="กรอกเงินรางวัล", style=discord.ButtonStyle.success, row=1)
+            prize = discord.ui.Button(label="กรอก Gold / TOKEN", style=discord.ButtonStyle.success, row=1)
             prize.callback = self.set_prize
             self.add_item(prize)
             preview = discord.ui.Button(label="Preview", style=discord.ButtonStyle.primary, row=1)
@@ -1165,7 +1236,8 @@ def register_inotiawar_reward_commands(
             lines.extend([
                 "",
                 f"สมาชิกไม่ซ้ำทั้ง Season: **{len(total_members)} คน**",
-                f"เงินรางวัลรวม: **{int(season.get('reward_total_gold', 0) or 0):,} Gold**" if int(season.get("reward_total_gold", 0) or 0) else "เงินรางวัลรวม: ยังไม่กรอก (ใส่ตอนบันทึกครบ 4 รอบ)",
+                f"เงินรางวัลรวม: **{int(season.get('reward_total_gold', 0) or 0):,} Gold**" if int(season.get("reward_total_gold", 0) or 0) else "เงินรางวัล Gold: ยังไม่กรอก/ไม่มี",
+                f"TOKEN รวม: **{int(season.get('reward_total_token', 0) or 0):,} TOKEN**",
                 f"ห้องรายงาน: **ตั้งแล้ว**" if str(season.get("report_channel_id") or "").isdigit() else "ห้องรายงาน: ยังไม่ได้เลือก",
                 "",
                 "ข้อมูลทั้งหมดอยู่ใน RAM เท่านั้น ไม่มี Firebase Read/Write สำหรับระบบรางวัล",
@@ -1218,13 +1290,15 @@ def register_inotiawar_reward_commands(
                     members=calculation["member_count"],
                     units=calculation["total_units"],
                     prize_gold=calculation["reward_total_gold"],
+                    prize_token=calculation["reward_total_token"],
                     pages=len(view.pages),
                     missing_dates=",".join(map(str, calculation.get("missing_dates", []))) or "none",
                 )
                 print(
                     f"🧮 IWREWARD PREVIEW RESULT | season_key={self.session.season_key} | "
                     f"members={calculation['member_count']} | units={calculation['total_units']} | "
-                    f"payout_total={calculation['payout_total_gold']} | reward_total={calculation['reward_total_gold']} | "
+                    f"gold={calculation['payout_total_gold']}/{calculation['reward_total_gold']} | "
+                    f"token={calculation['payout_total_token']}/{calculation['reward_total_token']} | "
                     "firebase_reads=0 firebase_writes=0",
                     flush=True,
                 )
@@ -1257,8 +1331,9 @@ def register_inotiawar_reward_commands(
         lines = [
             f"🏆 INOTIA WAR REWARD — SEASON {_safe_display_name(discord, season.get('season_name', ''))}",
             f"เงินรางวัลรวม: {calculation['reward_total_gold']:,} Gold",
+            f"TOKEN รวม: {calculation['reward_total_token']:,} TOKEN",
             f"สมาชิกทั้งหมด: {calculation['member_count']} คน | เข้าร่วมรวม: {calculation['total_units']} ครั้ง",
-            "หลักการแบ่ง: จำนวนรอบที่เข้าร่วมเป็นน้ำหนักส่วนแบ่ง (1–4 หน่วย)",
+            "หลักการแบ่ง: จำนวนรอบที่เข้าร่วมเป็นน้ำหนักเดียวกันสำหรับ Gold และ TOKEN (1–4 หน่วย)",
             "",
             "📋 สรุปการเข้าร่วมแต่ละรอบ",
         ]
@@ -1267,17 +1342,21 @@ def register_inotiawar_reward_commands(
             lines.append(
                 f"รอบ {number}: {_format_date(row.get('date'))} | {row['participant_count']} คน"
             )
-        lines.extend(["", "💰 สรุปเงินรางวัลรายสมาชิก", "ชื่อ | เข้าร่วม | สัดส่วน | ได้รับ (Gold)"])
+        lines.extend([
+            "",
+            "💰 สรุปรางวัลรายสมาชิก",
+            "ชื่อ | เข้าร่วม | สัดส่วน | Gold | TOKEN",
+        ])
         for item in calculation["allocations"]:
             lines.append(
                 f"{_safe_display_name(discord, item['display_name'])} | {item['attendance_count']}/4 รอบ | "
-                f"{item['share_percent']:.2f}% | {item['gold']:,}"
+                f"{item['share_percent']:.2f}% | {item['gold']:,} | {item['token']:,}"
             )
         lines.extend([
             "",
-            f"ยอดจ่ายรวม: {calculation['payout_total_gold']:,} / "
-            f"{calculation['reward_total_gold']:,} Gold",
-            "✅ ตรวจสอบแล้ว: ยอดจ่ายรวมตรงกับเงินรางวัลรวม",
+            f"ยอดจ่าย Gold: {calculation['payout_total_gold']:,} / {calculation['reward_total_gold']:,} Gold",
+            f"ยอดจ่าย TOKEN: {calculation['payout_total_token']:,} / {calculation['reward_total_token']:,} TOKEN",
+            "✅ ตรวจสอบแล้ว: ยอดจ่าย Gold และ TOKEN ตรงกับยอดรวมทั้งสองประเภท",
         ])
         raw_pages = _paginate_lines(lines, max_chars=MAX_REPORT_MESSAGE)
         total_pages = len(raw_pages)
@@ -1325,7 +1404,8 @@ def register_inotiawar_reward_commands(
             print(
                 f"📣 IWREWARD OFFLINE PUBLISH START | season_key={session.season_key} | "
                 f"members={calculation['member_count']} | units={calculation['total_units']} | "
-                f"reward_total={calculation['reward_total_gold']} | pages={len(pages)} | "
+                f"reward_gold={calculation['reward_total_gold']} | "
+                f"reward_token={calculation['reward_total_token']} | pages={len(pages)} | "
                 f"resume_from={first_pending + 1} | firebase_reads=0 firebase_writes=0",
                 flush=True,
             )
@@ -1360,7 +1440,8 @@ def register_inotiawar_reward_commands(
             print(
                 f"✅ IWREWARD OFFLINE PUBLISH COMPLETE | season_key={session.season_key} | "
                 f"pages={len(pages)} | members={calculation['member_count']} | "
-                f"payout_total={calculation['payout_total_gold']} | firebase_reads=0 firebase_writes=0",
+                f"payout_gold={calculation['payout_total_gold']} | "
+                f"payout_token={calculation['payout_total_token']} | firebase_reads=0 firebase_writes=0",
                 flush=True,
             )
             _PUBLISH_INFLIGHT.discard(progress_key)
@@ -1369,7 +1450,8 @@ def register_inotiawar_reward_commands(
                 f"✅ ประกาศสรุป Season **{_safe_display_name(discord, season.get('season_name'))}** "
                 f"ใน {channel.mention} เรียบร้อยแล้ว\n"
                 f"ส่งรายงานครบ {len(pages)} ข้อความ | สมาชิก {calculation['member_count']} คน | "
-                f"ยอดจ่าย **{calculation['payout_total_gold']:,} Gold**\n"
+                f"ยอดจ่าย **{calculation['payout_total_gold']:,} Gold** และ "
+                f"**{calculation['payout_total_token']:,} TOKEN**\n"
                 "ระบบรางวัลนี้ไม่บันทึกข้อมูลลง Firebase",
             )
         except Exception as exc:
@@ -1414,7 +1496,7 @@ def register_inotiawar_reward_commands(
             )
 
     print(
-        "✅ Inotia War Reward Calculator registered | command=/iwreward | "
+        "✅ Inotia War Gold + TOKEN Reward Calculator registered | command=/iwreward | "
         "ui=ephemeral-control-panel | rounds=4 | member_identity=normalized_name | "
         "duplicate_scope=per_round | storage=process-memory-only | firebase_reads=0 firebase_writes=0",
         flush=True,

@@ -1,4 +1,4 @@
-# V240_INOTIAWAR_OFFLINE_DISCORD_REPORT_2026-12-14 | BASE=V239_INOTIAWAR_REWARD_DISPLAY_AND_PERSISTENCE_FIX_2026-12-14
+# V241_INOTIAWAR_GOLD_TOKEN_OFFLINE_REWARD_2026-12-20 | BASE=V240_INOTIAWAR_OFFLINE_DISCORD_REPORT_2026-12-14
 import asyncio
 import discord
 import os
@@ -22,13 +22,13 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
 import bot as bot_module
 
-EXPECTED_BOT_PATCH_PREFIX = "V240_INOTIAWAR_OFFLINE_DISCORD_REPORT_2026-12-14"
+EXPECTED_BOT_PATCH_PREFIX = "V241_INOTIAWAR_GOLD_TOKEN_OFFLINE_REWARD_2026-12-20"
 ACTUAL_BOT_PATCH_VERSION = str(getattr(bot_module, "NOTICE_BF_PATCH_VERSION", "")).strip()
 if not ACTUAL_BOT_PATCH_VERSION.startswith(EXPECTED_BOT_PATCH_PREFIX):
     raise RuntimeError(
         "STARTUP VERSION GUARD FAILED: start.py requires "
         f"{EXPECTED_BOT_PATCH_PREFIX}, but bot.py reports "
-        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py, start.py and inotiawar_rewards.py from the same V240 package."
+        f"{ACTUAL_BOT_PATCH_VERSION or 'UNKNOWN'}. Replace bot.py, start.py and inotiawar_rewards.py from the same V241 package."
     )
 
 SKYNET_RUNTIME_ROLE = os.environ.get("SKYNET_RUNTIME_ROLE", "web").strip().lower()
